@@ -17,6 +17,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse, parse_qs
 import member_ads
+import item_groups
 
 VERSION  = '1.9.0'
 SSL_CTX  = ssl._create_unverified_context()
@@ -2683,7 +2684,6 @@ ITEM_MASTER_SRC = {
     '条码': 'code', '名称': 'name', '分类': 'group', '主单位': 'uom',
     '进货价': 'cost', '销售价': 'price', '商品状态': 'status',
 }
-ITEM_GROUP_MAX = 8
 ITEM_LIST_MAX  = 50   # rows listed per problem; the rest are only counted
 
 
@@ -2707,12 +2707,14 @@ def _im_money(v):
     return round(f, 2)
 
 
-def build_item_master_autocount(file_bytes):
+def build_item_master_autocount(file_bytes, saved_codes=None):
     """Pospal product export (.xlsx bytes) -> AutoCount Stock Item .xlsx.
 
     Returns a dict:
       ok=False, errors=[...]                    nothing generated
-      ok=True,  data=<xlsx bytes>, count=n, warnings={...}
+      ok=True,  data=<xlsx bytes>, count=n, warnings={...},
+                groups=[{name, code, count}]    one per Pospal category
+    saved_codes: the merchant's {category: ItemGroup code}, see item_groups.py.
     errors / warnings entries are plain strings that name the Excel row, so the
     merchant can find it in the file they uploaded.
     """
@@ -2785,9 +2787,6 @@ def build_item_master_autocount(file_bytes):
             errors.append(f'Row {rn} (barcode {code}): name is blank')
 
         group = str(cell(r, 'group') or '').strip()
-        if len(group) > ITEM_GROUP_MAX:
-            errors.append(f'{label}: category "{group}" is longer than '
-                          f'{ITEM_GROUP_MAX} characters. Please rename it in Pospal.')
 
         uom = str(cell(r, 'uom') or '').strip()
         if not uom or uom == '无':
@@ -2811,6 +2810,9 @@ def build_item_master_autocount(file_bytes):
     if not items:
         return {'ok': False, 'errors': ['No enabled products found in this file.']}
 
+    group_names = [it[2] for it in items if it[2]]
+    group_codes = item_groups.assign_codes(group_names, saved_codes)
+
     from openpyxl.styles import Font
     wb = openpyxl.Workbook(); out = wb.active; out.title = 'Stock Item'
     out['D1'] = 'MAX 8 CHARS'
@@ -2818,7 +2820,7 @@ def build_item_master_autocount(file_bytes):
     for ci, h in enumerate(ITEM_MASTER_HEADERS, 1):
         out.cell(2, ci, h).font = Font(bold=True)
     for rn, (code, name, group, uom, cost, price) in enumerate(items, start=3):
-        vals = [code, code, name, group or None, None, uom,
+        vals = [code, code, name, group_codes.get(group), None, uom,
                 1, cost, price, 'T', 'FIFO', None,
                 None, 'F', 'F', 'F', 0]
         for ci, v in enumerate(vals, 1):
@@ -2833,6 +2835,8 @@ def build_item_master_autocount(file_bytes):
 
     buf = io.BytesIO(); wb.save(buf)
     return {'ok': True, 'data': buf.getvalue(), 'count': len(items),
+            'groups': [{'name': n, 'code': c, 'count': group_names.count(n)}
+                       for n, c in group_codes.items()],
             'warnings': {'zeroCost': zero_cost, 'skipped': skipped}}
 
 
@@ -3965,7 +3969,8 @@ class Handler(BaseHTTPRequestHandler):
         # ── AutoCount Item Master: raw .xlsx bytes in, JSON (file as base64) out ─
         # JSON rather than a bare file so the page can show the problem list on
         # failure and the zero-cost / skipped lists on success. Nothing is kept
-        # on disk: the upload lives only for this request.
+        # on disk: the upload lives only for this request. With ?check=1 only the
+        # category -> ItemGroup codes come back, for the merchant to look over.
         elif pt == '/api/merchant/item-master':
             mid = self._merch_auth()
             if not mid:
@@ -3982,7 +3987,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': 'File is larger than 5 MB'}, 413); return
             raw = self.rfile.read(n)
             try:
-                res = build_item_master_autocount(raw)
+                res = build_item_master_autocount(raw, item_groups.load_codes(DATA_DIR, mid))
             except Exception as ex:
                 traceback.print_exc()
                 self._json({'ok': False, 'error': str(ex)}, 500); return
@@ -3992,6 +3997,8 @@ class Handler(BaseHTTPRequestHandler):
                             'problems': errs[:ITEM_LIST_MAX],
                             'problemCount': len(errs)}, 422, no_store=True)
                 return
+            if parse_qs(urlparse(self.path).query).get('check') == ['1']:
+                self._json({'ok': True, 'groups': res['groups']}, no_store=True); return
             w = res['warnings']
             self._json({
                 'ok': True,
@@ -4001,6 +4008,20 @@ class Handler(BaseHTTPRequestHandler):
                 'zeroCost': w['zeroCost'][:ITEM_LIST_MAX], 'zeroCostCount': len(w['zeroCost']),
                 'skipped':  w['skipped'][:ITEM_LIST_MAX],  'skippedCount':  len(w['skipped']),
             }, no_store=True)
+
+        # ── AutoCount Item Master: save the merchant's ItemGroup codes ─────────
+        elif pt == '/api/merchant/item-groups':
+            mid = self._merch_auth()
+            if not mid:
+                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
+            try:
+                item_groups.save_codes(DATA_DIR, mid, self._body().get('codes'))
+                self._json({'ok': True})
+            except item_groups.GroupCodeError as ex:
+                self._json({'ok': False, 'error': str(ex)}, 400)
+            except Exception:
+                traceback.print_exc()
+                self._json({'ok': False, 'error': 'Could not save the item group codes'}, 500)
 
         # ── Admin: edit any merchant's invoice template ────────────────────────
         elif pt == '/api/admin/invoice-settings':

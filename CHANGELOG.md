@@ -11,9 +11,12 @@
   (File → Import From Excel → Import Stock Item). Item code and barcode come
   from the Pospal barcode, unit from the main unit (blank or 无 becomes UNIT),
   and only enabled products are included. It uses no Pospal API quota.
-- If a barcode is blank or repeated, a name is blank, a category is longer
-  than 8 characters, or a price is not a valid number, no file is made and the
-  page lists the rows to fix. Products with cost 0.00 are still exported and
+- **Short codes for long categories.** AutoCount keeps only 8 characters of an
+  Item Group, so a longer category gets its own short code (for example
+  Fresh - Meat & Seafood becomes FRESHMEA). You can check and change the codes
+  before downloading, and they are saved for your next export.
+- If a barcode is blank or repeated, a name is blank, or a price is not a valid
+  number, no file is made and the page lists the rows to fix. Products with cost 0.00 are still exported and
   listed for you to check.
 
 ### Fixed

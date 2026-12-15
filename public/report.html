@@ -172,6 +172,18 @@ td:nth-child(2){text-align:center;font-weight:500}
 .im-res.ok{display:block;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534}
 .im-res ul{margin:6px 0 0 16px;max-height:160px;overflow-y:auto}
 .im-res .im-note{color:#92400e;margin-top:8px}
+.im-groups{display:none;margin-top:14px}
+.im-groups.show{display:block}
+.im-groups p{font-size:12px;line-height:1.5;color:#3f3f46;margin-bottom:8px}
+.im-gwrap{max-height:260px;overflow-y:auto;border:1px solid var(--bd);border-radius:6px}
+.im-gwrap table{width:100%;min-width:0;table-layout:fixed;border-collapse:collapse;font-size:12px}
+.im-gwrap th{position:sticky;top:0;background:#f4f4f5;color:var(--gy);text-align:left;font-size:11px;padding:6px 10px}
+.im-gwrap td{white-space:normal;padding:5px 10px;border-top:1px solid var(--bd);text-align:left;overflow-wrap:anywhere}
+.im-gwrap th:nth-child(2),.im-gwrap td:nth-child(2){text-align:right;width:48px;padding-left:4px;padding-right:4px}
+.im-gwrap th:nth-child(3),.im-gwrap td:nth-child(3){width:120px}
+.im-gwrap input{width:100%;box-sizing:border-box;border:1px solid var(--bd);border-radius:5px;padding:6px 8px;font-size:12px;font-family:ui-monospace,Menlo,Consolas,monospace;outline:none}
+.im-gwrap input:focus{border-color:var(--or);box-shadow:0 0 0 2px rgba(255,102,0,.15)}
+.im-gwrap input.bad{border-color:#dc2626;background:#fef2f2}
 .im-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
 
 /* ── Member QR modal: Homepage Ads block ── */
@@ -853,10 +865,46 @@ function imList(items, total) {
   const more = total > items.length ? `<li>… and ${total - items.length} more</li>` : '';
   return `<ul>${li}${more}</ul>`;
 }
-function openItemMaster() {
-  document.getElementById('imFile').value = '';
+let _imGroups = null;   // categories waiting for the merchant to check, or null
+function imReset() {
+  _imGroups = null;
+  document.getElementById('imGroups').classList.remove('show');
+  document.getElementById('imGroupRows').innerHTML = '';
+  document.getElementById('imGo').textContent = 'Generate & Download';
   const res = document.getElementById('imRes');
   res.className = 'im-res'; res.innerHTML = '';
+}
+function imShowGroups(groups) {
+  // Categories whose code differs from the name come first: those need a look.
+  _imGroups = [...groups.filter(g => g.code !== g.name), ...groups.filter(g => g.code === g.name)];
+  document.getElementById('imGroupRows').innerHTML = _imGroups.map(g =>
+    `<tr><td>${imEsc(g.name)}</td><td>${g.count}</td><td><input type="text" maxlength="8" value="${imEsc(g.code)}" aria-label="AutoCount code for ${imEsc(g.name)}" oninput="imCheckCodes()"></td></tr>`).join('');
+  document.getElementById('imGroups').classList.add('show');
+  document.getElementById('imGo').textContent = 'Save & Download';
+}
+// Marks blank and repeated codes; returns a message, or '' when all are fine.
+function imCheckCodes() {
+  const inputs = [...document.querySelectorAll('#imGroupRows input')];
+  const keys   = inputs.map(i => i.value.trim().toUpperCase());
+  const bad    = keys.map(k => !k || keys.filter(x => x === k).length > 1);
+  inputs.forEach((el, i) => el.classList.toggle('bad', bad[i]));
+  return bad.some(Boolean) ? 'Every category needs its own code. Please change the ones marked in red.' : '';
+}
+async function imPost(url, body, type) {
+  const r = await fetch(url, {method: 'POST', headers: {...hdr(), 'Content-Type': type}, body});
+  if (r.status === 401) { doLogout(); return null; }
+  return r.json().catch(() => ({ok: false, error: 'Server error (' + r.status + ')'}));
+}
+function imShowError(d) {
+  const res = document.getElementById('imRes');
+  res.className = 'im-res err';
+  res.innerHTML = d.problems
+    ? `<b>File not generated.</b> Please fix these in Pospal, export again and re-upload (${d.problemCount}):` + imList(d.problems, d.problemCount)
+    : imEsc(d.error || 'Failed');
+}
+function openItemMaster() {
+  document.getElementById('imFile').value = '';
+  imReset();
   document.getElementById('imOverlay').classList.add('show');
 }
 function imClose() { document.getElementById('imOverlay').classList.remove('show'); }
@@ -866,24 +914,27 @@ async function imGenerate() {
   const res  = document.getElementById('imRes');
   if (!file) { res.className = 'im-res err'; res.textContent = 'Please choose the Pospal product export file first.'; return; }
   const btn = document.getElementById('imGo');
-  const orig = btn.innerHTML;
-  btn.disabled = true; btn.textContent = '⏳ Generating…';
+  const codeError = _imGroups ? imCheckCodes() : '';
+  if (codeError) { imShowError({error: codeError}); return; }
+  const fileInput = document.getElementById('imFile');
+  btn.disabled = fileInput.disabled = true; btn.textContent = '⏳ Generating…';
   res.className = 'im-res'; res.innerHTML = '';
   try {
-    const r = await fetch('/api/merchant/item-master', {
-      method: 'POST',
-      headers: {...hdr(), 'Content-Type': 'application/octet-stream'},
-      body: file,
-    });
-    if (r.status === 401) { doLogout(); return; }
-    const d = await r.json().catch(() => ({ok: false, error: 'Server error (' + r.status + ')'}));
-    if (!d.ok) {
-      res.className = 'im-res err';
-      res.innerHTML = d.problems
-        ? `<b>File not generated.</b> Please fix these in Pospal, export again and re-upload (${d.problemCount}):` + imList(d.problems, d.problemCount)
-        : imEsc(d.error || 'Failed');
-      return;
+    if (_imGroups) {
+      const inputs = [...document.querySelectorAll('#imGroupRows input')];
+      const codes  = Object.fromEntries(_imGroups.map((g, i) => [g.name, inputs[i].value.trim()]));
+      const s = await imPost('/api/merchant/item-groups', JSON.stringify({codes}), 'application/json');
+      if (!s) return;
+      if (!s.ok) { imShowError(s); return; }
+    } else {
+      const c = await imPost('/api/merchant/item-master?check=1', file, 'application/octet-stream');
+      if (!c) return;
+      if (!c.ok) { imShowError(c); return; }
+      if (c.groups.some(g => g.code !== g.name)) { imShowGroups(c.groups); return; }
     }
+    const d = await imPost('/api/merchant/item-master', file, 'application/octet-stream');
+    if (!d) return;
+    if (!d.ok) { imShowError(d); return; }
     const bin = atob(d.file), bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const a = document.createElement('a');
@@ -898,7 +949,8 @@ async function imGenerate() {
   } catch (ex) {
     res.className = 'im-res err'; res.textContent = 'Upload error: ' + ex.message;
   } finally {
-    btn.disabled = false; btn.innerHTML = orig;
+    btn.disabled = fileInput.disabled = false;
+    btn.textContent = _imGroups ? 'Save & Download' : 'Generate & Download';
   }
 }
 
@@ -1884,7 +1936,17 @@ load();   // auto-load on entry
       then upload that file here as it is. Do not open and save it in Excel
       first &mdash; that can change the barcodes. Only enabled products are exported.
     </div>
-    <input type="file" id="imFile" accept=".xlsx">
+    <input type="file" id="imFile" accept=".xlsx" onchange="imReset()">
+    <div class="im-groups" id="imGroups">
+      <div class="im-sec">Item Group codes</div>
+      <p>AutoCount keeps only 8 characters of an Item Group, so longer categories get a short code. Change any code you like. They are saved for your next export.</p>
+      <div class="im-gwrap"><table>
+        <thead><tr><th>Category</th><th>Items</th><th>Code</th></tr></thead>
+        <tbody id="imGroupRows"></tbody>
+      </table></div>
+      <div class="im-warn">After importing, AutoCount shows only the code. To see the full name, type it once into <b>Description</b> in Stock Group Maintenance.<br>
+      If these items are already in AutoCount, changing a code moves them to another Item Group when you import again.</div>
+    </div>
     <div class="im-res" id="imRes"></div>
 
     <div class="im-sec">How to import into AutoCount</div>
