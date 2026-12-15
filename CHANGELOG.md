@@ -2,6 +2,26 @@
 
 ---
 
+## v1.9.0 — 2026-12-15
+
+### New
+- **AutoCount Item Master.** The AutoCount menu has a new **Item Master**
+  option. Export your product list from the Pospal back office, upload that
+  Excel file as it is, and download a file ready to paste into AutoCount
+  (File → Import From Excel → Import Stock Item). Item code and barcode come
+  from the Pospal barcode, unit from the main unit (blank or 无 becomes UNIT),
+  and only enabled products are included. It uses no Pospal API quota.
+- If a barcode is blank or repeated, a name is blank, a category is longer
+  than 8 characters, or a price is not a valid number, no file is made and the
+  page lists the rows to fix. Products with cost 0.00 are still exported and
+  listed for you to check.
+
+### Fixed
+- **AutoCount Sales Invoice import no longer shows Error.** The UOM column is
+  now left blank, so AutoCount uses each item's own unit instead of PCS.
+
+---
+
 ## v1.8.1 — 2026-11-16
 
 ### Improved
