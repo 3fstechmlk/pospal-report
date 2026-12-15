@@ -157,6 +157,23 @@ td:nth-child(2){text-align:center;font-weight:500}
 .si-field input:focus{border-color:var(--or);box-shadow:0 0 0 2px rgba(255,102,0,.15)}
 .si-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
 
+/* ── AutoCount Item Master modal ── */
+.im-overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:200;display:none;align-items:center;justify-content:center}
+.im-overlay.show{display:flex}
+.im-modal{background:#fff;border-radius:10px;width:480px;max-width:calc(100vw - 24px);max-height:calc(100vh - 40px);overflow-y:auto;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+.im-modal h3{font-size:15px;font-weight:700;margin-bottom:4px}
+.im-modal .im-sub{font-size:12px;color:var(--gy);margin-bottom:14px;line-height:1.5}
+.im-modal input[type=file]{width:100%;font-size:12px;border:1px dashed var(--bd);border-radius:6px;padding:10px}
+.im-sec{font-size:11px;font-weight:700;color:var(--gy);text-transform:uppercase;letter-spacing:.4px;margin:16px 0 6px}
+.im-steps{font-size:12px;line-height:1.6;padding-left:18px;color:#3f3f46}
+.im-warn{font-size:12px;line-height:1.5;background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:6px;padding:8px 10px;margin-top:8px}
+.im-res{margin-top:14px;font-size:12px;line-height:1.5;border-radius:6px;padding:10px 12px;display:none}
+.im-res.err{display:block;background:#fef2f2;border:1px solid #fecaca;color:#991b1b}
+.im-res.ok{display:block;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534}
+.im-res ul{margin:6px 0 0 16px;max-height:160px;overflow-y:auto}
+.im-res .im-note{color:#92400e;margin-top:8px}
+.im-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
+
 /* ── Member QR modal: Homepage Ads block ── */
 .mq-modal{max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow-y:auto;box-sizing:border-box}
 .mqa{margin-top:16px;padding-top:12px;border-top:1px solid var(--bd);text-align:left}
@@ -304,6 +321,10 @@ html:has(#mqOverlay.show),html:has(#mqOverlay.show) body{overflow:hidden}
         <div class="ac-menu-item" onclick="closeAcMenu();downloadSI()">
           <span class="mi-icon">🧾</span>
           <span>Sales Invoice<span class="mi-sub">Per ticket line items</span></span>
+        </div>
+        <div class="ac-menu-item" onclick="closeAcMenu();openItemMaster()">
+          <span class="mi-icon">📦</span>
+          <span>Item Master<span class="mi-sub">Stock items from Pospal product export</span></span>
         </div>
       </div>
     </div>
@@ -821,6 +842,64 @@ async function jeConfirm() {
 }
 function jeClose() {
   document.getElementById('jeOverlay').classList.remove('show');
+}
+
+// ── AutoCount Item Master (upload Pospal product export) ───────────
+function imEsc(v) {
+  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function imList(items, total) {
+  const li = items.map(x => `<li>${imEsc(x)}</li>`).join('');
+  const more = total > items.length ? `<li>… and ${total - items.length} more</li>` : '';
+  return `<ul>${li}${more}</ul>`;
+}
+function openItemMaster() {
+  document.getElementById('imFile').value = '';
+  const res = document.getElementById('imRes');
+  res.className = 'im-res'; res.innerHTML = '';
+  document.getElementById('imOverlay').classList.add('show');
+}
+function imClose() { document.getElementById('imOverlay').classList.remove('show'); }
+
+async function imGenerate() {
+  const file = document.getElementById('imFile').files[0];
+  const res  = document.getElementById('imRes');
+  if (!file) { res.className = 'im-res err'; res.textContent = 'Please choose the Pospal product export file first.'; return; }
+  const btn = document.getElementById('imGo');
+  const orig = btn.innerHTML;
+  btn.disabled = true; btn.textContent = '⏳ Generating…';
+  res.className = 'im-res'; res.innerHTML = '';
+  try {
+    const r = await fetch('/api/merchant/item-master', {
+      method: 'POST',
+      headers: {...hdr(), 'Content-Type': 'application/octet-stream'},
+      body: file,
+    });
+    if (r.status === 401) { doLogout(); return; }
+    const d = await r.json().catch(() => ({ok: false, error: 'Server error (' + r.status + ')'}));
+    if (!d.ok) {
+      res.className = 'im-res err';
+      res.innerHTML = d.problems
+        ? `<b>File not generated.</b> Please fix these in Pospal, export again and re-upload (${d.problemCount}):` + imList(d.problems, d.problemCount)
+        : imEsc(d.error || 'Failed');
+      return;
+    }
+    const bin = atob(d.file), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([bytes], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+    a.download = d.filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    let html = `<b>Downloaded ${d.count} item${d.count === 1 ? '' : 's'}.</b>`;
+    if (d.zeroCostCount) html += `<div class="im-note">${d.zeroCostCount} item(s) have cost 0.00 in Pospal and were exported with cost 0.00:</div>` + imList(d.zeroCost, d.zeroCostCount);
+    if (d.skippedCount)  html += `<div class="im-note">${d.skippedCount} product(s) are not enabled in Pospal and were left out:</div>` + imList(d.skipped, d.skippedCount);
+    res.className = 'im-res ok'; res.innerHTML = html;
+  } catch (ex) {
+    res.className = 'im-res err'; res.textContent = 'Upload error: ' + ex.message;
+  } finally {
+    btn.disabled = false; btn.innerHTML = orig;
+  }
 }
 
 // ── Sales Invoice settings ─────────────────────────────────────────
@@ -1793,6 +1872,36 @@ load();   // auto-load on entry
       <button class="btn btn-g" style="padding:6px 14px;font-size:12px" onclick="rwClose()">Cancel</button>
       <button class="btn btn-g" style="padding:6px 14px;font-size:12px" onclick="rwDownload()">⬇ Download List</button>
       <button class="btn btn-p" style="padding:6px 14px;font-size:12px" onclick="rwProceed()">Understood, Proceed</button>
+    </div>
+  </div>
+</div>
+
+<div class="im-overlay" id="imOverlay" onclick="if(event.target===this)imClose()">
+  <div class="im-modal">
+    <h3>AutoCount Item Master</h3>
+    <div class="im-sub">
+      In the Pospal back office, export your product list (商品资料) to Excel,
+      then upload that file here as it is. Do not open and save it in Excel
+      first &mdash; that can change the barcodes. Only enabled products are exported.
+    </div>
+    <input type="file" id="imFile" accept=".xlsx">
+    <div class="im-res" id="imRes"></div>
+
+    <div class="im-sec">How to import into AutoCount</div>
+    <ol class="im-steps">
+      <li>Open <b>File &rarr; Import From Excel &rarr; Import Stock Item</b>.</li>
+      <li>In the downloaded Excel, select from the <b>ItemCode</b> header in row 2 down to the last item, and copy. Do not select row 1.</li>
+      <li>Back in AutoCount, click <b>Paste from Clipboard</b>.</li>
+      <li>Check <b>Status</b>: new items show <b>New</b>, existing items show <b>Update</b>.</li>
+      <li>Click <b>Import</b>.</li>
+    </ol>
+    <div class="im-warn">
+      Do <b>not</b> use Universal Import &rarr; Stock &rarr; Import Stock Item &mdash; it reads 0 rows from this file.<br>
+      Importing again <b>overwrites</b> the item name, selling price and cost already in AutoCount.
+    </div>
+    <div class="im-foot">
+      <button class="btn btn-g" style="padding:6px 14px;font-size:12px" onclick="imClose()">Close</button>
+      <button class="btn btn-p" style="padding:6px 14px;font-size:12px" id="imGo" onclick="imGenerate()">Generate &amp; Download</button>
     </div>
   </div>
 </div>

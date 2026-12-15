@@ -72,6 +72,31 @@
 - Header: `data-signature`, `time-stamp`
 - Daily quota: 300 calls per merchant (Pospal limit)
 
+## AutoCount Item Master (Report → AutoCount → Item Master)
+- Merchant uploads the product export (商品资料) from the Pospal back office;
+  `build_item_master_autocount` reshapes it to the AutoCount 2.2 Stock Item
+  paste-import layout. **No Pospal API call, no quota.** Upload is not stored.
+- Output layout (verified by a real AutoCount 2.2 Rev 51 import): row 1 notes
+  (D1 `MAX 8 CHARS`, E1 `MAX 12 CHARS`), row 2 header, row 3+ items. Header
+  text/case/order is fixed (`Itemtype` with lower-case t).
+- Mapping: ItemCode/Barcode = 条码 · Description = 名称 · ItemGroup = 分类
+  as-is (Chinese kept; >8 chars is refused) · Itemtype blank · UOM = 主单位
+  (`无`/blank → `UNIT`) · Cost/Price = 进货价/销售价 · only 商品状态 = 启用.
+  Cost 0 is exported and listed as a warning.
+- Refused (no file generated): bad/missing headers, barcode blank, duplicate
+  (trim + case-insensitive), stored as a number (file re-saved in Excel),
+  name blank, category > 8 chars, cost/price not a number or negative.
+- **TODO — English headers:** only the Chinese export headers are supported.
+  Merchants on an English Pospal back office will get "Missing column(s)".
+  Add the English header names to `ITEM_MASTER_SRC` once we have a real
+  English export to copy them from (don't guess them).
+- AutoCount Sales Invoice export leaves **UOM blank** so AutoCount uses the
+  item's own UOM. It used to write `PCS`, and AutoCount Import Cash Sale
+  marked every such document **Error** once items had their UOM from 主单位
+  (blank-UOM lines imported as New in the same test).
+- SQL Accounting Sales Invoice still writes `_UOM = PCS` — not changed because
+  it hasn't been tested in SQL. Expect the same problem; fix once confirmed.
+
 ## Pay Methods
 - Priority: `KNOWN_PAY_CODES` → `queryAllPayMethod` → `queryMyPayMethod` showName → `payOverrides`
 - `payOverrides` in `data/merchants.json` = highest priority, permanent override

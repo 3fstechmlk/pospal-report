@@ -9,7 +9,7 @@ Stop:  Ctrl + C
 """
 
 import hashlib, json, time, urllib.request, ssl, traceback
-import os, threading, uuid, signal, io, math
+import os, threading, uuid, signal, io, math, base64
 from datetime import datetime as _dt
 from datetime import date, timedelta, datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2435,9 +2435,12 @@ def build_sales_invoice_autocount(merchant, start, end, debtor_code=None, debtor
                 qty        = float(item.get('quantity', 1) or 1)
                 unit_price = round(float(item.get('sellPrice', 0) or 0), 2)
                 item_code  = item.get('productBarcode', '') or ''
+                # UOM left blank: AutoCount then uses the item's own UOM. Writing
+                # 'PCS' made every line Error once items came in via Item Master
+                # with UOM from Pospal 主单位 (12BTL/CTN, KG, UNIT ...).
                 ws.append([
                     doc_no, doc_date, DEBTOR_CODE, DEBTOR_NAME, DISPLAY_TERM,
-                    item_code, item.get('name', ''), 'PCS', qty, unit_price,
+                    item_code, item.get('name', ''), None, qty, unit_price,
                 ])
 
     buf = io.BytesIO()
@@ -2657,6 +2660,180 @@ def build_sales_invoice_sql(merchant, start, end, debtor_code=None, debtor_name=
                 ws.append(row)
 
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+
+
+# ── AutoCount Item Master (from the merchant's own Pospal product export) ─────
+# The merchant exports 商品资料 from the Pospal back office and uploads that
+# .xlsx; we reshape it into the AutoCount 2.2 Stock Item paste-import layout.
+# No Pospal API call is made, so it costs no quota.
+#
+# Output layout was verified by a real import into AutoCount 2.2 (Rev 51):
+# row 1 = notes (D1/E1 only), row 2 = header, row 3+ = one item per row.
+# Header text, case and order must not change -- note the lower-case t in
+# "Itemtype".  Only Chinese Pospal headers are supported for now (see NOTES.md).
+ITEM_MASTER_MAX_UPLOAD = 5 * 1024 * 1024
+ITEM_MASTER_HEADERS = [
+    'ItemCode', 'Barcode', 'Description', 'ItemGroup', 'Itemtype', 'UOM',
+    'Rate', 'Cost', 'Price', 'StockControl', 'CostingMethod', 'Quantity',
+    'DocDate', 'HasBatchNo', 'HasSerialNo', 'IsCalcBonusPoint', 'DutyRate',
+]
+# Pospal export column -> our key.  Headers are matched after dropping the
+# "（必填）" suffix, so the "required" marker Pospal adds may come or go.
+ITEM_MASTER_SRC = {
+    '条码': 'code', '名称': 'name', '分类': 'group', '主单位': 'uom',
+    '进货价': 'cost', '销售价': 'price', '商品状态': 'status',
+}
+ITEM_GROUP_MAX = 8
+ITEM_LIST_MAX  = 50   # rows listed per problem; the rest are only counted
+
+
+def _im_header(v):
+    s = str(v or '').strip()
+    for suf in ('（必填）', '(必填)'):
+        s = s.replace(suf, '')
+    return s.strip()
+
+
+def _im_money(v):
+    """Pospal writes prices as text ("20.00"). None if not a usable number."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        f = float(str(v).strip().replace(',', ''))
+    except ValueError:
+        return None
+    if f != f or f in (float('inf'), float('-inf')):
+        return None
+    return round(f, 2)
+
+
+def build_item_master_autocount(file_bytes):
+    """Pospal product export (.xlsx bytes) -> AutoCount Stock Item .xlsx.
+
+    Returns a dict:
+      ok=False, errors=[...]                    nothing generated
+      ok=True,  data=<xlsx bytes>, count=n, warnings={...}
+    errors / warnings entries are plain strings that name the Excel row, so the
+    merchant can find it in the file they uploaded.
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        raise RuntimeError('openpyxl not installed')
+
+    try:
+        src = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+    except Exception:
+        return {'ok': False, 'errors': [
+            'Cannot read this file. Please upload the .xlsx exported from the '
+            'Pospal back office (not .xls or .csv).']}
+
+    ws   = src.worksheets[0]
+    rows = ws.iter_rows(values_only=True)
+    head = next(rows, None) or ()
+    col  = {}
+    for ci, h in enumerate(head):
+        key = ITEM_MASTER_SRC.get(_im_header(h))
+        if key and key not in col:
+            col[key] = ci
+    missing = [k for k, v in ITEM_MASTER_SRC.items() if v not in col]
+    if missing:
+        return {'ok': False, 'errors': [
+            'This does not look like a Pospal product export. Missing column(s): '
+            + ', '.join(missing)]}
+
+    def cell(r, key):
+        ci = col[key]
+        return r[ci] if ci < len(r) else None
+
+    errors   = []
+    items    = []
+    seen     = {}    # normalised code -> first Excel row
+    skipped  = []    # not 启用
+    zero_cost= []
+    for rn, r in enumerate(rows, start=2):
+        if not r or all(v is None or (isinstance(v, str) and not v.strip()) for v in r):
+            continue
+        raw_code = cell(r, 'code')
+        name     = str(cell(r, 'name') or '').strip()
+        label    = f'Row {rn}' + (f' ({name})' if name else '')
+
+        status = str(cell(r, 'status') or '').strip()
+        if status != '启用':
+            skipped.append(f'{label}: status "{status or "blank"}"')
+            continue
+
+        # Excel turns a barcode into a number once the file is opened and saved:
+        # leading zeros are gone and long ones become 9.56E+12. Refuse rather
+        # than export a code that no longer matches the POS.
+        if isinstance(raw_code, (int, float)) and not isinstance(raw_code, bool):
+            errors.append(f'{label}: barcode is stored as a number, not text. '
+                          'Please upload the original Pospal export without '
+                          'opening and saving it in Excel.')
+            continue
+        code = str(raw_code or '').strip()
+        if not code:
+            errors.append(f'{label}: barcode is blank')
+            continue
+        norm = code.upper()
+        if norm in seen:
+            errors.append(f'{label}: barcode {code} is the same as row {seen[norm]}')
+            continue
+        seen[norm] = rn
+
+        if not name:
+            errors.append(f'Row {rn} (barcode {code}): name is blank')
+
+        group = str(cell(r, 'group') or '').strip()
+        if len(group) > ITEM_GROUP_MAX:
+            errors.append(f'{label}: category "{group}" is longer than '
+                          f'{ITEM_GROUP_MAX} characters. Please rename it in Pospal.')
+
+        uom = str(cell(r, 'uom') or '').strip()
+        if not uom or uom == '无':
+            uom = 'UNIT'
+
+        cost  = _im_money(cell(r, 'cost'))
+        price = _im_money(cell(r, 'price'))
+        for lbl, raw, val in (('cost', cell(r, 'cost'), cost),
+                              ('selling price', cell(r, 'price'), price)):
+            if val is None:
+                errors.append(f'{label}: {lbl} "{raw if raw is not None else ""}" is not a number')
+            elif val < 0:
+                errors.append(f'{label}: {lbl} {val:.2f} is negative')
+        if cost == 0:
+            zero_cost.append(label)
+
+        items.append((code, name, group, uom, cost, price))
+
+    if errors:
+        return {'ok': False, 'errors': errors}
+    if not items:
+        return {'ok': False, 'errors': ['No enabled products found in this file.']}
+
+    from openpyxl.styles import Font
+    wb = openpyxl.Workbook(); out = wb.active; out.title = 'Stock Item'
+    out['D1'] = 'MAX 8 CHARS'
+    out['E1'] = 'MAX 12 CHARS'
+    for ci, h in enumerate(ITEM_MASTER_HEADERS, 1):
+        out.cell(2, ci, h).font = Font(bold=True)
+    for rn, (code, name, group, uom, cost, price) in enumerate(items, start=3):
+        vals = [code, code, name, group or None, None, uom,
+                1, cost, price, 'T', 'FIFO', None,
+                None, 'F', 'F', 'F', 0]
+        for ci, v in enumerate(vals, 1):
+            c = out.cell(rn, ci, v)
+            if ci in (1, 2):
+                c.number_format = '@'
+            elif ci in (8, 9):
+                c.number_format = '0.00'
+    for letter, w in zip('ABCDEFGHIJKLMNOPQ',
+                         (16, 16, 44, 12, 14, 12, 6, 10, 10, 13, 15, 10, 10, 12, 12, 16, 9)):
+        out.column_dimensions[letter].width = w
+
+    buf = io.BytesIO(); wb.save(buf)
+    return {'ok': True, 'data': buf.getvalue(), 'count': len(items),
+            'warnings': {'zeroCost': zero_cost, 'skipped': skipped}}
 
 
 # ── HTTP Handler ───────────────────────────────────────────────────────────────
@@ -3784,6 +3961,46 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': True})
             except Exception as ex:
                 self._json({'ok': False, 'error': str(ex)}, 400)
+
+        # ── AutoCount Item Master: raw .xlsx bytes in, JSON (file as base64) out ─
+        # JSON rather than a bare file so the page can show the problem list on
+        # failure and the zero-cost / skipped lists on success. Nothing is kept
+        # on disk: the upload lives only for this request.
+        elif pt == '/api/merchant/item-master':
+            mid = self._merch_auth()
+            if not mid:
+                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
+            if self.headers.get('Transfer-Encoding') is not None:
+                self._json({'ok': False, 'error': 'Content-Length required'}, 411); return
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                n = -1
+            if n <= 0:
+                self._json({'ok': False, 'error': 'No file uploaded'}, 400); return
+            if n > ITEM_MASTER_MAX_UPLOAD:
+                self._json({'ok': False, 'error': 'File is larger than 5 MB'}, 413); return
+            raw = self.rfile.read(n)
+            try:
+                res = build_item_master_autocount(raw)
+            except Exception as ex:
+                traceback.print_exc()
+                self._json({'ok': False, 'error': str(ex)}, 500); return
+            if not res['ok']:
+                errs = res['errors']
+                self._json({'ok': False, 'error': 'File not generated',
+                            'problems': errs[:ITEM_LIST_MAX],
+                            'problemCount': len(errs)}, 422, no_store=True)
+                return
+            w = res['warnings']
+            self._json({
+                'ok': True,
+                'count': res['count'],
+                'filename': f'AutoCount_Item_Master_{date.today()}.xlsx',
+                'file': base64.b64encode(res['data']).decode(),
+                'zeroCost': w['zeroCost'][:ITEM_LIST_MAX], 'zeroCostCount': len(w['zeroCost']),
+                'skipped':  w['skipped'][:ITEM_LIST_MAX],  'skippedCount':  len(w['skipped']),
+            }, no_store=True)
 
         # ── Admin: edit any merchant's invoice template ────────────────────────
         elif pt == '/api/admin/invoice-settings':
