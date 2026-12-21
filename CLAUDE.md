@@ -11,11 +11,24 @@
 
 ## Deploy SOP ("部署上线" / "上线去console" / "部署" / "上线")
 
-六步，按顺序走，不得跳步。前四步不碰服务器，随时可以中止。
+六步，按顺序走，不得跳步。前四步不改服务器，随时可以中止。
 
-### Step 1 — 问用户要发什么版本（**不得自行决定**）
+### Step 1 — 对齐线上版本，再问用户要发什么版本（**不得自行决定**）
 
-每次部署前都要先问，把当前版本号、这次改了什么、建议的新版本号一起列出来，
+**先确认本地包含线上正在跑的版本。** 不止一个人在部署，在旧代码上改完再部署，
+会把别人已经上线的功能整个覆盖掉：
+
+```bash
+git fetch origin && git show origin/main:run.py | grep -m1 "^VERSION"; grep -m1 "^VERSION" run.py; ssh -i "/c/Users/JONA TAI/.ssh/id_ed25519" -o StrictHostKeyChecking=no root@5.223.80.199 "curl -s http://localhost:8080/api/version"
+```
+
+三个号对不上就先处理，不要往下走：
+
+- 线上比 `origin/main` 新 → 有人部署了却没合进 `main`，**停下来**交给用户，先把那个
+  版本合进 `main`。
+- `origin/main` 比本地新 → 先 `git merge origin/main` 把别人的改动合进来，有冲突就停下。
+
+然后再问用户，把当前版本号、这次改了什么、建议的新版本号一起列出来，
 等用户确认后才改 `run.py` 的 `VERSION`。
 
 建议遵循：
@@ -52,24 +65,50 @@
   ```
 - 能在本地起服务就起（`preview_start`，端口 8081），实际点一遍改动的地方
 
-### Step 4 — Push 到 GitHub（**部署前必须完成**）
+### Step 4 — 合进 `main` 并推到 GitHub（**部署前必须完成**）
+
+远端：`https://github.com/3fstechmlk/pospal-report`。`main` 是主线，**线上跑的必须是
+`main` 上的 commit**。每人在自己的分支开发（`jona_pospal_report`、`jd_pospal_report`），
+经 PR 合进 `main`。
+
+**4.1 提交并推个人分支**
 
 ```bash
-git add -A && git commit && git push
+git add -A && git commit && git push origin HEAD
 ```
 
-远端：`https://github.com/3fstechmlk/pospal-report`，分支 `pospal-main`。
+**4.2 合进 `main`** —— 合并方式问用户：
 
-**先推后部署，不能反过来。** 服务器上没有代码的版本管理，部署是直接 tar 覆盖；
-推上去的那个 commit 就是这次上线内容的唯一凭据，出事了才知道线上到底是什么。
+- 在 GitHub 上开 PR 到 `main`，由用户在网页上点 Merge；或者
+- 用户同意时直接快进推送，PR 会自动标成已合并。`main` 上有别人的新提交时这条会被
+  拒绝，那就回 Step 1 先合并，**不要加 `--force`**：
+  ```bash
+  git push origin HEAD:main
+  ```
 
-**push 没成功就不许部署。** 不管是被权限拦、认证失败还是网络问题，一律**停下来**
-交给用户处理，不要"先部署了回头再推"。v1.3.0 就是这么上的线：push 被拦，照样部署，
-结果那段时间线上跑的代码在任何地方都没有记录，出问题无从比对。
+**4.3 确认本地就是 `main`** —— 5.2 打包的是本地目录，不是 git，工作区里没提交的
+改动也会被带上线：
 
-> 历史包袱：仓库里另有 `main` / `master` 两条旧线和 4 个 tag，含一家在营商户
-> （YOU MI KITCHEN）硬编码在旧 PHP/Node 实现里的真实 appId/appKey。**那两条线和
-> 那些 tag 永远不要推。** 只推 `pospal-main`。那把 key 该轮换。
+```bash
+git fetch origin && git merge --ff-only origin/main && git status --short && git rev-parse HEAD origin/main
+```
+
+两个 hash 必须相同，`git status --short` 除了 `?? .agents/` 不能有别的。
+
+**先合进 `main` 再部署，不能反过来。** 服务器上没有代码的版本管理，部署是直接 tar
+覆盖；`main` 上的那个 commit 就是这次上线内容的唯一凭据，出事了才知道线上到底是什么。
+
+**push 或合并没成功就不许部署。** 不管是被权限拦、认证失败、PR 还没合还是网络问题，
+一律**停下来**交给用户处理，不要"先部署了回头再推"。
+- v1.3.0：push 被拦，照样部署，那段时间线上跑的代码在任何地方都没有记录，出问题无从比对。
+- v1.9.0：PR 还开着就部署了，`main` 在 v1.8.1 停了 6 天（2026-12-15 → 12-21）。
+  这期间任何人从 `main` 拉代码再部署，都会把 v1.9.0 的功能覆盖掉。
+
+> 历史包袱：远端 `main` 在 2026-12 换成了现在这条主线（原 `pospal-main`，远端已删除）。
+> 旧的 PHP/Node 实现在本地改名为 `legacy-main` / `legacy-master`，连同本地的 4 个旧 tag
+> （`v1.0`–`v1.2.1`），含一家在营商户（YOU MI KITCHEN）硬编码的真实 appId/appKey。
+> **这两个本地分支和那些 tag 永远不要推**，也不要用 `git push --tags` / `--follow-tags`。
+> 那把 key 该轮换。
 
 ### Step 5 — 部署上线
 
