@@ -114,6 +114,11 @@ async function doLogin() {
     if (!d.ok) throw new Error(d.error || 'Login failed');
     sessionStorage.setItem('merchantToken', d.token);
     sessionStorage.setItem('merchantName',  d.name);
+    // An HQ starts on All Stores; the pages read hqIsHq to know a store picker
+    // belongs in the top bar before /api/merchant/me has come back.
+    sessionStorage.removeItem('hqStore');
+    if (d.isHq) sessionStorage.setItem('hqIsHq', '1');
+    else        sessionStorage.removeItem('hqIsHq');
     window.location.href = '/report';
   } catch (e) {
     errEl.textContent = e.message;

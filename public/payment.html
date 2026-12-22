@@ -136,7 +136,9 @@ td:last-child{font-weight:600;background:#fff7ed}
 </div>
 
 <script src="/datepicker.js?v=6"></script>
+<script src="/dialog.js?v=1"></script>
 <script src="/quota-meter.js?v=1"></script>
+<script src="/hq-store.js?v=1"></script>
 <script src="/landscape.js?v=3"></script>
 <script>LandscapeView.mount(document.querySelector('.page > .tc'));</script>
 <script>
@@ -155,14 +157,23 @@ if (!TOKEN) window.location.href = '/';
   let gone = false;
   window.fetch = async (...args) => {
     const res = await raw(...args);
-    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')) {
-      gone = true;            // one logout even when several requests fail at once
-      doLogout();
+    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')
+        && !String(args[0] || '').includes('/merchant/me')) {
+      // Check before logging out.  An HQ showing All Stores gets a 401 by design
+      // from anything that only means something for one merchant, and that is not
+      // a dead session -- /merchant/me is the test that holds for both.
+      if (!(await HQ.sessionAlive())) {
+        gone = true;          // one logout even when several requests fail at once
+        doLogout();
+      }
     }
     return res;
   };
 })();
 const NAME  = sessionStorage.getItem('merchantName') || '';
+// X-Store carries the HQ's picked store; absent for a merchant login and for an
+// HQ viewing All Stores, which is what makes the server aggregate.
+const hdr = () => Object.assign({'Authorization': 'Bearer ' + TOKEN}, HQ.headers());
 fetch('/api/version').then(r=>r.json()).then(d=>{const el=document.getElementById('versionBadge');if(el)el.textContent='v'+d.version;}).catch(()=>{});
 
 if (!TOKEN) { window.location.href = '/'; }
@@ -220,7 +231,7 @@ function makeRow(r, isTotal) {
 async function loadCachedDays() {
   try {
     const r = await fetch('/api/merchant/usage?peek=1', {
-      headers: {'Authorization': 'Bearer ' + TOKEN}
+      headers: hdr()
     });
     const d = await r.json();
     if (d.ok) document.getElementById('cachedDays').textContent = d.cachedDays;
@@ -243,7 +254,7 @@ async function load() {
 
   try {
     const r = await fetch(`/api/merchant/payment-report?start=${s}&end=${e}`, {
-      headers: {'Authorization': 'Bearer ' + TOKEN}
+      headers: hdr()
     });
     // Sessions live in the server's memory: a restart leaves the token string in
     // sessionStorage but makes it worthless, so 401 means log out, not "error".
@@ -300,9 +311,9 @@ async function doExport() {
   btn.disabled = true; btn.textContent = '⏳';
   try {
     const r = await fetch(`/api/merchant/payment-report/export?start=${s}&end=${e}`, {
-      headers: {'Authorization': 'Bearer ' + TOKEN}
+      headers: hdr()
     });
-    if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.error || 'Export failed'); return; }
+    if (!r.ok) { const d = await r.json().catch(()=>({})); await Dlg.alert(d.error || 'Export failed'); return; }
     const blob = await r.blob();
     const a = document.createElement('a');
     const cd = r.headers.get('Content-Disposition') || '';
@@ -312,7 +323,7 @@ async function doExport() {
     a.click();
     URL.revokeObjectURL(a.href);
   } catch(ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = orig;
   }
@@ -330,9 +341,9 @@ async function ccConfirm() {
   ccClose();
   await fetch('/api/cache/clear', {
     method: 'POST',
-    headers: {'Authorization': 'Bearer ' + TOKEN}
+    headers: hdr()
   });
-  alert('Cache cleared.');
+  await Dlg.alert('Cache cleared.');
   document.getElementById('cachedDays').textContent = '0';
 }
 function ccClose() { document.getElementById('ccOverlay').classList.remove('show'); }
@@ -340,14 +351,26 @@ function ccClose() { document.getElementById('ccOverlay').classList.remove('show
 function doLogout() {
   sessionStorage.removeItem('merchantToken');
   sessionStorage.removeItem('merchantName');
+  sessionStorage.removeItem('hqStore');      // else the next login inherits this HQ's pick
+  sessionStorage.removeItem('hqIsHq');
   window.location.href = '/';
 }
 
 QuotaMeter.mount({
   into   : document.getElementById('quotaMeter'),
-  headers: () => ({'Authorization': 'Bearer ' + TOKEN}),
+  headers: hdr,
   onData : d => { if (d.cachedDays != null) document.getElementById('cachedDays').textContent = d.cachedDays; }
 });
+
+// Who is looking: draws the store picker for an HQ, and corrects the header name
+// when a store is picked (sessionStorage still holds the previous scope's).
+(async () => {
+  const me = await HQ.me();
+  if (!me) { doLogout(); return; }
+  document.getElementById('merchantName').textContent = me.name;
+  document.getElementById('mLabel').textContent = me.name;
+  HQ.mount(me);
+})();
 
 // Auto-load on entry
 loadCachedDays();

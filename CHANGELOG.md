@@ -2,6 +2,39 @@
 
 ---
 
+## v2.0.0 — 2026-12-22
+
+### New
+- **HQ accounts.** A head office can now sign in once and see every store that
+  belongs to it. The Sales Report, Payment Report and Transactions pages each
+  gain a store picker next to the company name: leave it on **All stores** for
+  one combined total across the group, or pick a single store to see only that
+  one. Everything else on those pages works exactly as before.
+- **Totals are a real sum, not an estimate.** Every figure — gross, discount,
+  tax, charges, net, transaction count — is added up from the stores
+  themselves, day by day. A store with no sales on a day still counts as a zero
+  for that day, so the dates always line up.
+- **Payment methods are merged by name.** Two stores can use the same payment
+  code for different things, so the group view matches them on the method name
+  instead. Cash stays first, as it does on a single store.
+- **An HQ costs no extra Pospal quota.** It has no App ID or App Key of its
+  own and reads only what its stores would have read anyway.
+- **Your head office is set up for you.** Which stores sit under an HQ is
+  managed by 3FS, not from the merchant side. A store can belong to one HQ
+  only, so the same sales can never be counted twice.
+
+### Changed
+- **AutoCount and SQL Accounting are per-store for now.** Sign in with the
+  store's own account to use them. An HQ login sees Export and the reports as
+  usual; the accounting exports will follow.
+- **Clearer message boxes.** The grey browser pop-ups have been replaced
+  throughout with boxes that match the rest of the page. Anything that deletes
+  or removes something now asks first and says what will happen.
+- **Admin Console** splits into Merchants and HQ, with the version badge and
+  Logout moved up to the top bar.
+
+---
+
 ## v1.9.0 — 2026-12-15
 
 ### New

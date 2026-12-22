@@ -18,6 +18,23 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;fo
 
 /* ── Login ── */
 #loginWrap{display:flex;align-items:center;justify-content:center;min-height:calc(100vh - 52px)}
+.topbar nav{align-items:center}
+/* Grey boxes, not white ones: these two are the least important things on the
+   bar, and white on #18181b outranks the orange Admin tab beside them. Kept a
+   step lighter than the bar so they still read as boxes. */
+.tb-ver,.tb-out{background:#27272a;color:#d4d4d8;border:1px solid #3f3f46;border-radius:6px;
+  cursor:pointer;transition:background .12s,border-color .12s,color .12s}
+.tb-ver:hover,.tb-out:hover{background:#3f3f46;border-color:#52525b;color:#fff}
+.tb-ver:active,.tb-out:active{background:#52525b}
+.tb-ver{font-family:'Menlo','Consolas',monospace;font-size:11px;font-weight:600;letter-spacing:.2px;
+  padding:5px 10px;margin-right:6px}
+.tb-out{font-family:inherit;font-size:12.5px;font-weight:600;padding:5px 13px;margin-left:8px}
+/* The bar stays on the login screen; the view switch goes, and so do the two
+   controls that need a session — Logout, and the badge whose changelog is
+   admin-only and would answer 401. */
+body.logged-out #vswitch,
+body.logged-out .tb-ver,
+body.logged-out .tb-out{display:none}
 .login-card{background:var(--wh);border:1px solid var(--bd);border-radius:10px;padding:36px 40px;width:360px;box-shadow:0 4px 20px rgba(0,0,0,.1)}
 .login-card h2{font-size:18px;font-weight:700;margin-bottom:6px}
 .login-card p{color:var(--gy);font-size:12px;margin-bottom:24px}
@@ -45,6 +62,7 @@ td.mono{font-family:monospace;font-size:12px;color:var(--gy)}
 .col-num{width:48px}.col-name{width:24%}.col-user{width:14%}
 .col-status{width:100px}.col-sales{width:130px;text-align:right}
 .col-act{width:370px}  /* room for Activate on deactivated rows */
+.col-hq{width:12%}     /* without a width of its own this column collapses to 0 */
 
 /* Status filter pills */
 .filter-pills{display:flex;gap:4px}
@@ -393,15 +411,45 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
 .ir-preview{flex:1 1 0;min-height:0;padding:10px}
 .ir-pop{max-width:calc(100vw - 16px)}
 }
+
+/* HQ accounts */
+.hq-chip{display:inline-block;background:#fff7ed;border:1px solid #fed7aa;color:#c2410c;
+  font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:99px;white-space:nowrap}
+.hq-row{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:7px 10px;border:1px solid var(--bd);border-radius:7px;margin-bottom:6px;background:#fff}
+.hq-pick{max-height:260px;overflow-y:auto}
+
+/* ── Merchants / HQ view switch (top bar) ──────────────────────────────────
+   One list at a time.  Visibility is driven by a class on #adminWrap rather than
+   by each caller, so loadPending() can keep setting its own display without
+   having to know which view is on screen. */
+.vswitch{display:flex;gap:2px;background:rgba(255,255,255,.07);border-radius:7px;padding:3px}
+.vswitch button{background:none;border:none;color:#a1a1aa;font-family:inherit;font-size:12.5px;
+  font-weight:600;padding:5px 14px;border-radius:5px;cursor:pointer;transition:background .12s,color .12s}
+.vswitch button:hover{color:#fff}
+.vswitch button.on{background:var(--or);color:#fff}
+#adminWrap.view-hq #pendingCard,
+#adminWrap.view-hq #merchantsCard,
+#adminWrap.view-hq #filterPills,
+#adminWrap.view-hq #bAddMerchant,
+#adminWrap.view-merchants #hqCard,
+#adminWrap.view-merchants #bAddHq{display:none!important}
+@media(max-width:700px){.vswitch button{padding:5px 10px;font-size:12px}}
 </style>
 </head>
-<body>
+<body class="logged-out">
 
 <nav class="topbar">
   <div class="brand">3FS TECHNOLOGY</div>
+  <div class="vswitch" id="vswitch">
+    <button id="vbMerchants" class="on" onclick="setAdminView('merchants')">Merchants</button>
+    <button id="vbHq" onclick="setAdminView('hq')">HQ</button>
+  </div>
   <nav>
+    <button id="versionBadge" class="tb-ver" onclick="openChangelog()" title="View update history"></button>
     <a href="/">Sales Report</a>
     <a href="/admin" class="on">Admin</a>
+    <button class="tb-out" onclick="doLogout()">Logout</button>
   </nav>
 </nav>
 
@@ -425,18 +473,17 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
 <div class="page">
 
   <div class="toolbar">
-    <h1>Merchant Management</h1>
-    <input class="search" type="text" id="searchInput" placeholder="Search…" oninput="renderTable()">
-    <div class="filter-pills">
+    <h1 id="adminTitle">Merchant Management</h1>
+    <input class="search" type="text" id="searchInput" placeholder="Search…" oninput="onSearch()">
+    <div class="filter-pills" id="filterPills">
       <button class="pill on" data-filter="all"         onclick="setFilter('all')">All</button>
       <button class="pill"    data-filter="active"      onclick="setFilter('active')">Active</button>
       <button class="pill"    data-filter="inactive_10" onclick="setFilter('inactive_10')">Inactive 10d</button>
       <button class="pill"    data-filter="inactive_30" onclick="setFilter('inactive_30')">Inactive 30d</button>
       <button class="pill"    data-filter="deactivated" onclick="setFilter('deactivated')">Deactivated</button>
     </div>
-    <button class="btn btn-p btn-sm" onclick="openAdd()">+ Add Merchant</button>
-    <button id="versionBadge" class="vbtn" onclick="openChangelog()" title="View update history"></button>
-    <button class="btn btn-g btn-sm" onclick="doLogout()">Log Out</button>
+    <button class="btn btn-p btn-sm" id="bAddMerchant" onclick="openAdd()">+ Add Merchant</button>
+    <button class="btn btn-p btn-sm" id="bAddHq" onclick="openAddHq()">+ Add HQ</button>
   </div>
 
   <!-- Workflow pending setup card -->
@@ -450,7 +497,27 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
     <div id="pendingBody"></div>
   </div>
 
-  <div class="card">
+  <!-- HQ accounts: one login over several merchants -->
+  <div class="card" id="hqCard">
+    <div class="card-head">
+      <h2>HQ Accounts</h2>
+      <span id="hqCount" style="font-size:12px;color:var(--gy);margin-left:8px"></span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th class="col-num">#</th>
+          <th class="col-name">HQ Store Name</th>
+          <th class="col-user">HQ Username</th>
+          <th>Stores</th>
+          <th class="col-act">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="hqBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="merchantsCard">
     <div class="card-head">
       <h2>Merchants</h2>
       <span id="refreshLabel" style="font-size:11px;color:var(--gy);display:none">↻ Refreshing…</span>
@@ -462,6 +529,7 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
           <th class="col-num">#</th>
           <th class="col-name">Company Name</th>
           <th class="col-user">Username</th>
+          <th class="col-hq">HQ</th>
           <th class="col-status">Status</th>
           <th class="col-sales">This Month (RM)</th>
           <th class="col-act">Actions</th>
@@ -472,6 +540,71 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
   </div>
 
 </div>
+</div>
+
+<!-- ── HQ: add / edit ─────────────────────────────────────────────────────── -->
+<div class="overlay" id="hqModal" onclick="if(event.target===this)closeHq()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="hqTitle">Add HQ Account</h3>
+      <button class="modal-close" onclick="closeHq()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="hqId">
+      <div class="form-row">
+        <label>HQ Store Name</label>
+        <input type="text" id="hqName" placeholder="e.g. JAYA GROUP SDN BHD">
+      </div>
+      <div class="form-row">
+        <label>HQ Username</label>
+        <input type="text" id="hqAccount" class="mono" placeholder="e.g. jayahq">
+        <div class="parse-hint">Signs in at the same login page as the merchants, so this
+          username must not clash with a merchant's.</div>
+      </div>
+      <div class="form-row" id="hqPwRow">
+        <label id="hqPwLabel">Default Password</label>
+        <input type="text" id="hqPw" value="123456" placeholder="123456">
+        <div class="parse-hint" id="hqPwHint" style="display:none">Leave this empty and the current
+          password stays as it is. Type a new one to change it — it takes effect on Save.</div>
+      </div>
+      <div class="parse-hint" style="margin-top:14px">An HQ has no Pospal App ID or App Key of its
+        own. Every figure it shows is read from the stores bound to it, so it costs no extra
+        API quota.</div>
+      <div class="msg err" id="hqErr"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-g" onclick="closeHq()">Cancel</button>
+      <button class="btn btn-p" id="bHqSave" onclick="saveHq()">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── HQ: which stores sit under it ──────────────────────────────────────── -->
+<div class="overlay" id="hqStoresModal" onclick="if(event.target===this)closeHqStores()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="hqStoresTitle">Stores</h3>
+      <button class="modal-close" onclick="closeHqStores()">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div class="parse-hint" style="margin:0 0 14px">Add and Remove take effect immediately —
+        there is no Save button, and closing this window does not undo them.</div>
+      <div class="section-div"><span>Bound to this HQ</span></div>
+      <div id="hqBound"></div>
+      <div class="section-div" style="margin-top:18px"><span>Add a store</span></div>
+      <div class="form-row">
+        <input type="text" id="hqSearch" placeholder="Search merchants by name or username"
+               oninput="renderHqPick()">
+        <div class="parse-hint">A merchant already under another HQ is not listed — unbind it
+          there first. One merchant can only ever sit under one HQ.</div>
+      </div>
+      <div id="hqPick" class="hq-pick"></div>
+      <div class="msg err" id="hqStoresErr"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-g" onclick="closeHqStores()">Done</button>
+    </div>
+  </div>
 </div>
 
 <!-- ── Add / Edit Modal ───────────────────────────────────────────────────── -->
@@ -698,6 +831,7 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
 <div class="toast" id="toast"></div>
 
 <script src="/invoice-template.js?v=23"></script>
+<script src="/dialog.js?v=1"></script>
 <script>
 // ── Stale session → out ─────────────────────────────────────────────────
 // Admin sessions live in the server's memory too, so a restart invalidates the
@@ -828,6 +962,7 @@ function doLogout() {
   localStorage.removeItem(CACHE_KEY);
   _statsLoaded = false;
   if (_statsInterval) { clearInterval(_statsInterval); _statsInterval = null; }
+  document.body.classList.add('logged-out');
   document.getElementById('adminWrap').style.display = 'none';
   document.getElementById('loginWrap').style.display = 'flex';
   document.getElementById('pwInput').value = '';
@@ -841,10 +976,13 @@ function authHeaders() {
 let _statsInterval = null;
 
 function showAdmin() {
+  document.body.classList.remove('logged-out');
   document.getElementById('loginWrap').style.display = 'none';
   document.getElementById('adminWrap').style.display = 'block';
+  setAdminView('merchants');
   if (loadCache()) renderTable();
   loadData();
+  loadHqs();
   loadPending();
   if (_statsInterval) clearInterval(_statsInterval);
   _statsInterval = setInterval(loadStats, 600000);
@@ -937,7 +1075,7 @@ function renderTable() {
     merchants.length === 0 ? '' : `${list.length} of ${merchants.length} merchants`;
 
   const tbody = document.getElementById('mBody');
-  const COLS  = 6;
+  const COLS  = 7;   // #, name, user, HQ, status, sales, actions
 
   if (merchants.length === 0) {
     tbody.innerHTML = `<tr><td colspan="${COLS}" class="empty-td">No merchants yet. Click <strong>+ Add Merchant</strong> to get started.</td></tr>`;
@@ -961,6 +1099,7 @@ function renderTable() {
       <td style="color:#a1a1aa;font-size:12px;overflow:visible">${i + 1}</td>
       <td><strong>${esc(m.name)}</strong>${m.hasAppKey === false ? ' <span style="background:#fef2f2;border:1px solid #fecaca;color:#dc2626;font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;vertical-align:middle">NO KEY</span>' : ''}</td>
       <td class="mono">${esc(m.account || '–')}</td>
+      <td>${m.hqName ? `<span class="hq-chip">${esc(m.hqName)}</span>` : '<span style="color:#d4d4d8;font-size:11px">–</span>'}</td>
       <td>${hasStats ? statusBadge(s) : '<span style="color:#a1a1aa;font-size:11px">–</span>'}</td>
       <td class="num-r">${hasStats ? fmtSales(s.month_sales) : '<span style="color:#a1a1aa">–</span>'}</td>
       <td class="actions">
@@ -1697,7 +1836,9 @@ function openSetupPending(name, account, wf_id) {
 async function dismissPending(wf_id, account, btn) {
   const row  = document.getElementById('pr-' + wf_id);
   const name = row ? row.querySelector('.pending-name').textContent : '';
-  if (!confirm(`Dismiss "${name}"?\n\nThis will hide it from Pending Setup permanently.`)) return;
+  if (!await Dlg.confirm(`Dismiss "${name}"?\n\nIt stays hidden from Pending Setup. `
+      + `If this account is added as a merchant later, it reappears on its own.`,
+      {title: 'Dismiss pending setup', okText: 'Dismiss', danger: true})) return;
   btn.disabled = true;
   try {
     await fetch('/api/admin/pending-dismiss', {
@@ -2225,8 +2366,10 @@ function irPopInsertVar(sel) {
   irElSet('text', cur + v);
 }
 
-function resetIrStyle() {
-  if (!confirm('Reset layout, fonts and all element customizations to the default template?\n\nCompany info is kept.')) return;
+async function resetIrStyle() {
+  if (!await Dlg.confirm('Reset layout, fonts and all element customisations to the default '
+      + 'template?\n\nCompany info is kept. This cannot be undone.',
+      {title: 'Reset invoice template', okText: 'Reset', danger: true})) return;
   irAccent = '';
   irEl = {};
   document.getElementById('irAccent').value = '#ff6600';
@@ -2251,6 +2394,268 @@ async function saveIr() {
     closeIr();
   } catch (e) { showToast('Save failed: ' + e.message); }
   finally { btn.disabled = false; btn.textContent = 'Save'; }
+}
+
+// ── HQ accounts ────────────────────────────────────────────────────────────────
+// An HQ is a login that owns several merchants: it has no Pospal credentials, and
+// every figure it shows is read from its stores.  The binding lives on the merchant
+// (one hq_id), which is why a store can only ever sit under one HQ — the server
+// refuses the second bind with a 409 rather than moving it silently.
+let hqs = [];
+
+async function loadHqs() {
+  try {
+    const r = await fetch('/api/admin/hqs', {headers: authHeaders()});
+    if (r.status === 401) { doLogout(); return; }
+    const d = await r.json();
+    hqs = d.hqs || [];
+    renderHqs();
+  } catch (e) { /* the merchants table is the page's main job — don't block it */ }
+}
+
+function renderHqs() {
+  const tb = document.getElementById('hqBody');
+  const q  = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+  // Store names count as a match too: "which HQ is 3FS 288 under?" is the
+  // question this list gets asked, and the stores are right there in the row.
+  const list = !q ? hqs : hqs.filter(h =>
+    (h.name || '').toLowerCase().includes(q) ||
+    (h.account || '').toLowerCase().includes(q) ||
+    h.stores.some(st => (st.name || '').toLowerCase().includes(q)));
+
+  document.getElementById('hqCount').textContent =
+    !hqs.length ? ''
+    : q ? `${list.length} of ${hqs.length} HQ${hqs.length > 1 ? 's' : ''}`
+        : `${hqs.length} HQ${hqs.length > 1 ? 's' : ''}`;
+
+  if (!hqs.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="empty-td">No HQ accounts yet. An HQ signs in at the '
+                 + 'merchant login and sees every store bound to it, with a total across them.</td></tr>';
+    return;
+  }
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="empty-td">No HQ matches that search.</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map((h, i) => `<tr>
+    <td style="color:#a1a1aa;font-size:12px;overflow:visible">${i + 1}</td>
+    <td><strong>${esc(h.name)}</strong></td>
+    <td class="mono">${esc(h.account || '–')}</td>
+    <td>${h.stores.length
+          ? h.stores.map(s => `<span class="hq-chip">${esc(s.name)}</span>`).join(' ')
+          : '<span style="color:#a1a1aa;font-size:11px">none yet</span>'}</td>
+    <td class="actions">
+      <button class="btn btn-g btn-sm" onclick="openHqStores('${h.id}')">Stores (${h.stores.length})</button>
+      <button class="btn btn-g btn-sm" style="margin-left:4px" onclick="openEditHq('${h.id}')">Edit</button>
+      <button class="btn btn-r btn-sm" style="margin-left:4px" onclick="deleteHq('${h.id}','${esc(h.name)}')">Del</button>
+    </td>
+  </tr>`).join('');
+}
+
+function openAddHq() {
+  document.getElementById('hqTitle').textContent = 'Add HQ Account';
+  document.getElementById('hqId').value = '';
+  document.getElementById('hqName').value = '';
+  document.getElementById('hqAccount').value = '';
+  document.getElementById('hqPw').value = '123456';
+  document.getElementById('hqPwLabel').textContent = 'Default Password';
+  document.getElementById('hqPw').placeholder = '';
+  document.getElementById('hqPwHint').style.display = 'none';
+  document.getElementById('hqErr').style.display = 'none';
+  document.getElementById('hqModal').classList.add('show');
+  setTimeout(() => document.getElementById('hqName').focus(), 80);
+}
+
+function openEditHq(id) {
+  const h = hqs.find(x => x.id === id);
+  if (!h) return;
+  document.getElementById('hqTitle').textContent = 'Edit HQ Account';
+  document.getElementById('hqId').value = h.id;
+  document.getElementById('hqName').value = h.name;
+  document.getElementById('hqAccount').value = h.account || '';
+  // Blank means "leave the password alone".  Pre-filling it with the real one is
+  // not an option — only the hash is stored — and pre-filling a default would
+  // silently reset the password of anyone who edits just the name.
+  document.getElementById('hqPw').value = '';
+  document.getElementById('hqPwLabel').textContent = 'New Password';
+  document.getElementById('hqPw').placeholder = 'Leave blank to keep current password';
+  document.getElementById('hqPwHint').style.display = 'block';
+  document.getElementById('hqErr').style.display = 'none';
+  document.getElementById('hqModal').classList.add('show');
+}
+
+function closeHq() { document.getElementById('hqModal').classList.remove('show'); }
+
+async function saveHq() {
+  const id   = document.getElementById('hqId').value;
+  const name = document.getElementById('hqName').value.trim();
+  const acct = document.getElementById('hqAccount').value.trim();
+  const pwRaw = document.getElementById('hqPw').value.trim();
+  const pw    = pwRaw || '123456';
+  const err  = document.getElementById('hqErr');
+  const btn  = document.getElementById('bHqSave');
+  err.style.display = 'none';
+  if (!name || !acct) {
+    err.textContent = 'HQ name and username are both required.';
+    err.style.display = 'block'; return;
+  }
+  btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const r = await fetch(id ? '/api/admin/hqs/' + id : '/api/admin/hqs', {
+      method : id ? 'PUT' : 'POST',
+      headers: authHeaders(),
+      body   : JSON.stringify(id ? {name, account: acct, password: pwRaw}
+                                 : {name, account: acct, password: pw}),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'Save failed');
+    closeHq();
+    showToast(id ? (pwRaw ? 'HQ updated — password changed' : 'HQ updated')
+                 : 'HQ created');
+    await loadHqs();
+    await loadData();          // the merchants table shows which HQ owns each store
+  } catch (e) {
+    err.textContent = e.message; err.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = 'Save';
+  }
+}
+
+
+async function deleteHq(id, name) {
+  const h = hqs.find(x => x.id === id);
+  const n = h ? h.stores.length : 0;
+  if (!await Dlg.confirm(`Delete HQ "${name}"?\n\n`
+             + (n ? `Its ${n} store${n > 1 ? 's' : ''} will be released — the merchants themselves `
+                  + `are not deleted and keep their own logins.`
+                 : 'It has no stores bound to it.'),
+             {title: 'Delete HQ account', okText: 'Delete', danger: true})) return;
+  try {
+    const r = await fetch('/api/admin/hqs/' + id, {method: 'DELETE', headers: authHeaders()});
+    const d = await r.json();
+    if (!d.ok) throw new Error('Delete failed');
+    showToast('HQ deleted');
+    await loadHqs();
+    await loadData();
+  } catch (e) { showToast(e.message); }
+}
+
+// ── HQ: stores under it ────────────────────────────────────────────────────────
+let _hqStoresId = '';
+
+function openHqStores(id) {
+  _hqStoresId = id;
+  const h = hqs.find(x => x.id === id);
+  if (!h) return;
+  document.getElementById('hqStoresTitle').textContent = 'Stores — ' + h.name;
+  document.getElementById('hqSearch').value = '';
+  document.getElementById('hqStoresErr').style.display = 'none';
+  renderHqBound(); renderHqPick();
+  document.getElementById('hqStoresModal').classList.add('show');
+}
+
+function closeHqStores() {
+  document.getElementById('hqStoresModal').classList.remove('show');
+  _hqStoresId = '';
+}
+
+function renderHqBound() {
+  const h  = hqs.find(x => x.id === _hqStoresId);
+  const el = document.getElementById('hqBound');
+  if (!h || !h.stores.length) {
+    el.innerHTML = '<div class="parse-hint">No stores bound yet.</div>';
+    return;
+  }
+  el.innerHTML = h.stores.map(s => `<div class="hq-row">
+    <div><strong>${esc(s.name)}</strong> <span class="mono" style="color:var(--gy);font-size:11px">${esc(s.account || '')}</span></div>
+    <button class="btn btn-r btn-sm" onclick="unbindStore('${s.id}', '${esc(s.name)}')">Remove</button>
+  </div>`).join('');
+}
+
+function renderHqPick() {
+  const q  = (document.getElementById('hqSearch').value || '').trim().toLowerCase();
+  const el = document.getElementById('hqPick');
+  // Only merchants under no HQ at all: the server would refuse the rest with a 409,
+  // so offering them here would only produce an error the admin cannot act on.
+  let free = merchants.filter(m => !m.hqId);
+  if (q) free = free.filter(m => (m.name || '').toLowerCase().includes(q)
+                              || (m.account || '').toLowerCase().includes(q));
+  if (!free.length) {
+    el.innerHTML = '<div class="parse-hint">' + (q ? 'No unbound merchant matches that.'
+      : 'Every merchant is already bound to an HQ.') + '</div>';
+    return;
+  }
+  el.innerHTML = free.slice(0, 40).map(m => `<div class="hq-row">
+    <div><strong>${esc(m.name)}</strong> <span class="mono" style="color:var(--gy);font-size:11px">${esc(m.account || '')}</span></div>
+    <button class="btn btn-p btn-sm" onclick="bindStore('${m.id}')">Add</button>
+  </div>`).join('')
+    + (free.length > 40 ? '<div class="parse-hint">Showing the first 40 — narrow the search.</div>' : '');
+}
+
+async function bindStore(mid) {
+  const err = document.getElementById('hqStoresErr');
+  err.style.display = 'none';
+  try {
+    const r = await fetch(`/api/admin/hqs/${_hqStoresId}/bind`, {
+      method: 'POST', headers: authHeaders(), body: JSON.stringify({mid}),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'Bind failed');
+    await loadHqs(); await loadData();
+    renderHqBound(); renderHqPick();
+    showToast('Store added — saved');
+  } catch (e) { err.textContent = e.message; err.style.display = 'block'; }
+}
+
+async function unbindStore(mid, name) {
+  // Takes effect at once and there is no undo, so ask — the same courtesy the
+  // merchant list's Del button gets.  A mis-click here silently drops a binding.
+  const h = hqs.find(x => x.id === _hqStoresId);
+  if (!await Dlg.confirm(`Remove "${name || 'this store'}" from ${h ? h.name : 'this HQ'}?\n\n`
+             + `It takes effect immediately. The merchant itself is not deleted and keeps `
+             + `its own login; it just stops appearing in this HQ's reports.`,
+             {title: 'Remove store from HQ', okText: 'Remove', danger: true})) return;
+  const err = document.getElementById('hqStoresErr');
+  err.style.display = 'none';
+  try {
+    const r = await fetch(`/api/admin/hqs/${_hqStoresId}/unbind`, {
+      method: 'POST', headers: authHeaders(), body: JSON.stringify({mid}),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'Unbind failed');
+    await loadHqs(); await loadData();
+    renderHqBound(); renderHqPick();
+    showToast('Store removed — saved');
+  } catch (e) { err.textContent = e.message; err.style.display = 'block'; }
+}
+
+// ── Merchants / HQ view switch ─────────────────────────────────────────────────
+// Which list is on screen.  The page lands on Merchants every time — this is not
+// remembered across reloads, so /admin always opens on the merchant list.
+// Pending Setup belongs to the merchant list and is hidden with it (the CSS rule
+// wins over loadPending()'s own display, so that function stays as it was).
+// One search box serves both lists — two would mean two states to keep straight
+// and a stale filter waiting behind the other tab.  Switching clears it, so a
+// list is never shown filtered by a term typed for the other one.
+function onSearch() {
+  if (document.getElementById('adminWrap').classList.contains('view-hq')) renderHqs();
+  else renderTable();
+}
+
+function setAdminView(v) {
+  const wrap = document.getElementById('adminWrap');
+  const box  = document.getElementById('searchInput');
+  box.value = '';
+  box.placeholder = v === 'hq' ? 'Search HQ name or username…' : 'Search…';
+  wrap.classList.toggle('view-hq',        v === 'hq');
+  wrap.classList.toggle('view-merchants', v !== 'hq');
+  document.getElementById('vbMerchants').classList.toggle('on', v !== 'hq');
+  document.getElementById('vbHq').classList.toggle('on',        v === 'hq');
+  document.getElementById('adminTitle').textContent =
+    v === 'hq' ? 'HQ Management' : 'Merchant Management';
+  // Clearing the box above is not enough — the list it filtered is still on
+  // screen, so redraw the one now being shown against the now-empty term.
+  if (v === 'hq') renderHqs(); else renderTable();
 }
 
 </script>

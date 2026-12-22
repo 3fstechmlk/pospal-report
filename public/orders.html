@@ -65,6 +65,8 @@ tbody tr.trow{border-bottom:1px solid var(--bd);transition:background .1s}
 tbody tr.trow:last-child{border-bottom:0}
 tbody tr.trow:hover{background:#fafafa}
 tbody tr.refrow{background:#fff5f5}
+/* Which store a ticket came from -- only present in an HQ's All-Stores view */
+.stname{color:var(--or);font-size:9.5px;font-weight:600;margin-top:2px;letter-spacing:.2px}
 tbody tr.refrow:hover{background:#fee2e2}
 tbody tr.invrow{opacity:.45}
 tbody tr.invrow td{text-decoration:line-through;text-decoration-color:#d4d4d8}
@@ -425,13 +427,17 @@ tbody tr.trow td:first-child{padding-left:4px;padding-right:4px}
 </div><!-- .page -->
 
 <script src="/datepicker.js?v=6"></script>
+<script src="/dialog.js?v=1"></script>
 <script src="/quota-meter.js?v=1"></script>
+<script src="/hq-store.js?v=1"></script>
 <script src="/invoice-template.js?v=23"></script>
 <script>
 // ── Auth ──────────────────────────────────────────────────────────────────────
 const TOKEN = sessionStorage.getItem('merchantToken');
 if (!TOKEN) window.location.href = '/';
-const hdr = () => ({'Authorization': 'Bearer ' + TOKEN});
+// X-Store carries the HQ's picked store; absent for a merchant login and for an
+// HQ viewing All Stores, which is what makes the server aggregate.
+const hdr = () => Object.assign({'Authorization': 'Bearer ' + TOKEN}, HQ.headers());
 
 // ── Stale session → out ─────────────────────────────────────────────────
 // The server keeps sessions in memory, so a restart invalidates every token while
@@ -445,9 +451,15 @@ const hdr = () => ({'Authorization': 'Bearer ' + TOKEN});
   let gone = false;
   window.fetch = async (...args) => {
     const res = await raw(...args);
-    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')) {
-      gone = true;            // one logout even when several requests fail at once
-      doLogout();
+    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')
+        && !String(args[0] || '').includes('/merchant/me')) {
+      // Check before logging out.  An HQ showing All Stores gets a 401 by design
+      // from anything that only means something for one merchant, and that is not
+      // a dead session -- /merchant/me is the test that holds for both.
+      if (!(await HQ.sessionAlive())) {
+        gone = true;          // one logout even when several requests fail at once
+        doLogout();
+      }
     }
     return res;
   };
@@ -463,11 +475,10 @@ fetch('/api/version').then(r=>r.json()).then(d=>{
 // the string stays in sessionStorage -- the check at the top of this file only sees
 // that string and lets the page render.  Treat a 401 here as "this session is gone"
 // and leave, instead of sitting on a page that looks logged in until something fails.
-fetch('/api/merchant/me',{headers:hdr()}).then(r=>{
-  if(r.status === 401) { doLogout(); return null; }
-  return r.json();
-}).then(d=>{
-  if(d && d.ok) document.getElementById('merchantName').textContent=d.name;
+HQ.me().then(d=>{
+  if(!d){ doLogout(); return; }
+  document.getElementById('merchantName').textContent=d.name;
+  HQ.mount(d);            // store picker for an HQ; a no-op for a merchant login
 }).catch(()=>{});
 
 fetch('/api/merchant/invoice-settings',{headers:hdr()}).then(r=>r.json()).then(d=>{
@@ -720,7 +731,7 @@ function renderRows(tickets) {
       <td class="c"><button class="xbtn" onclick="tog(this,'${esc(tid(t))}')" title="View items">
         <svg width="9" height="9" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
       </button></td>
-      <td class="mono dim" style="font-size:10.5px">${esc(t.sn||'—')}</td>
+      <td class="mono dim" style="font-size:10.5px">${esc(t.sn||'—')}${t.storeName?`<div class="stname">${esc(t.storeName)}</div>`:''}</td>
       <td class="mono" style="font-size:11px">
         <span>${dp?dd+'/'+mo+'/'+y:'—'}</span>
         <span style="color:#a1a1aa;margin-left:5px">${tp?tp.slice(0,5):''}</span>
@@ -934,7 +945,7 @@ async function doExportOrders() {
     });
     if (!r.ok) {
       const d = await r.json().catch(()=>({}));
-      alert(d.error || 'Export failed'); return;
+      await Dlg.alert(d.error || 'Export failed'); return;
     }
     const blob = await r.blob();
     const cd = r.headers.get('Content-Disposition') || '';
@@ -946,7 +957,7 @@ async function doExportOrders() {
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
     closeExport();
   } catch(ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = '⬇ Download .xlsx';
   }
@@ -1015,11 +1026,11 @@ async function saveInvSettings() {
       body: JSON.stringify(s)
     });
     const d = await resp.json();
-    if (!d.ok) { alert('Failed to save. Please try again.'); return; }
+    if (!d.ok) { await Dlg.alert('Failed to save. Please try again.'); return; }
     // Merge, don't replace: keep the admin-managed template (blocks, el, accent)
     // in the local cache so invoices keep their layout until the next reload.
     _invSettings = Object.assign({}, _invSettings, s);
-  } catch(e) { alert('Failed to save. Please try again.'); return; }
+  } catch(e) { await Dlg.alert('Failed to save. Please try again.'); return; }
   finally { if (btn) { btn.disabled = false; btn.textContent = 'Save Settings'; } }
   closeInvSettings();
 }
@@ -1073,7 +1084,13 @@ function collectInputs(uid) {
 // ── Build Invoice HTML (shared engine: /invoice-template.js) ──────────────────
 function buildInvoiceHtml(t, autoprint, remark='', member=null, inputs=null) {
   const fallbackName = document.getElementById('merchantName').textContent || '3FS Technology';
-  return InvoiceTemplate.build(t, getInvSettings(), {autoprint, remark, member, inputs, PM, fallbackName});
+  // In an HQ's All-Stores view the invoice belongs to the store that issued the
+  // ticket, not to the HQ, so that store's name wins over the HQ's own invoice
+  // settings.  The rest of the template (address, logo, footer) is still the HQ's
+  // single set -- pick that store in the selector for its own letterhead.
+  const st = t.storeName ? Object.assign({}, getInvSettings(), {name: t.storeName})
+                         : getInvSettings();
+  return InvoiceTemplate.build(t, st, {autoprint, remark, member, inputs, PM, fallbackName});
 }
 
 // ── Fetch member helper ───────────────────────────────────────────────────────
@@ -1092,7 +1109,7 @@ async function printInvoice(uid) {
   const t = window._TM && window._TM[uid]; if (!t) return;
   // Open window synchronously (must be in user-gesture context before any await)
   const w = window.open('', '_blank', 'width=720,height=840');
-  if (!w) { alert('Please allow popups to print invoices.'); return; }
+  if (!w) { await Dlg.alert('Please allow popups to print invoices.'); return; }
   w.document.write('<p style="font-family:Arial;padding:40px;color:#71717a">Loading invoice…</p>');
   const remark = ((document.getElementById('remark_' + uid) || {}).value || '').trim();
   const inputs = collectInputs(uid);
@@ -1107,11 +1124,11 @@ async function waInvoice(uid, remark='') {
   const t = window._TM && window._TM[uid]; if (!t) return;
   // Open WhatsApp window synchronously before any await
   const waWin = window.open('', '_blank');
-  if (!waWin) { alert('Please allow popups for WhatsApp.'); return; }
+  if (!waWin) { await Dlg.alert('Please allow popups for WhatsApp.'); return; }
   waWin.document.write('<p style="font-family:Arial;padding:40px;color:#71717a">Preparing WhatsApp message…</p>');
 
   const s = getInvSettings();
-  const merch = s.name || document.getElementById('merchantName').textContent || '3FS Technology';
+  const merch = t.storeName || s.name || document.getElementById('merchantName').textContent || '3FS Technology';
   const [dp,tp] = (t.datetime||'').split(' ');
   const [y,mo,dd] = (dp||'').split('-');
   const tax = r2(t.taxFee||0), svc = r2(t.serviceFee||0), rnd = r2(t.rounding||0);
@@ -1255,7 +1272,7 @@ function ss(s){
   document.getElementById('sv2').style.display = s==='d' ? '' : 'none';
 }
 function showErr(m){const e=document.getElementById('errBar');e.style.display=m?'':'none';e.textContent=m}
-function doLogout(){sessionStorage.removeItem('merchantToken');sessionStorage.removeItem('merchantName');window.location.href='/'}
+function doLogout(){sessionStorage.removeItem('merchantToken');sessionStorage.removeItem('merchantName');sessionStorage.removeItem('hqStore');sessionStorage.removeItem('hqIsHq');window.location.href='/'}
 
 // ── Default dates (last 7 days) ───────────────────────────────────────────────
 (()=>{

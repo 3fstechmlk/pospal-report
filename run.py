@@ -19,7 +19,7 @@ from urllib.parse import urlparse, parse_qs
 import member_ads
 import item_groups
 
-VERSION  = '1.9.0'
+VERSION  = '2.0.0'
 SSL_CTX  = ssl._create_unverified_context()
 PORT     = int(os.environ.get('PORT') or 8080)   # env override so a local copy can run beside 8080
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +31,7 @@ for _d in (PUB_DIR, DATA_DIR, CACHE_DIR):
     os.makedirs(_d, exist_ok=True)
 
 MERCHANTS_FILE   = os.path.join(DATA_DIR, 'merchants.json')
+HQ_FILE          = os.path.join(DATA_DIR, 'hq.json')
 CONFIG_FILE      = os.path.join(DATA_DIR, 'config.json')
 SYNC_STATE_FILE  = os.path.join(DATA_DIR, 'sync_state.json')
 PAY_METHODS_FILE = os.path.join(DATA_DIR, 'pay_methods.json')
@@ -578,6 +579,146 @@ def delete_merchant(mid):
         _pending_undismiss(deleted['account'])
     return True
 
+# ── HQ accounts ────────────────────────────────────────────────────────────────
+# An HQ is a login that owns several merchants. It has no appId/appKey of its own:
+# every figure it shows is read from its member merchants, so it burns no extra quota
+# beyond what those merchants' own reports would.
+#
+# The membership link lives on the MERCHANT (`hq_id`), not as a member list on the HQ.
+# A single-valued field is what makes "a merchant can only ever sit under one HQ" true
+# by construction — with a list on each HQ, two HQs could both name the same merchant
+# and nothing in the data would say which one is wrong.
+_hq_lock = threading.Lock()
+
+def _load_hqs():
+    if os.path.exists(HQ_FILE):
+        with open(HQ_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    return []
+
+def _save_hqs(hqs):
+    tmp = HQ_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(hqs, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, HQ_FILE)   # atomic rename — same reason as _save_ms
+
+def get_all_hqs():
+    with _hq_lock:
+        return _load_hqs()
+
+def get_hq(hid):
+    for h in get_all_hqs():
+        if h['id'] == hid:
+            return h
+    return None
+
+def get_hq_by_account(account):
+    for h in get_all_hqs():
+        if h.get('account', '').lower() == account.lower():
+            return h
+    return None
+
+def hq_stores(hid):
+    """Merchants bound to this HQ, in merchants.json order."""
+    return [m for m in get_all_merchants() if m.get('hq_id') == hid]
+
+def account_taken(account, exclude_mid=None, exclude_hq=None):
+    """Merchants and HQs share one login box, so an account must be unique across both.
+    Returns 'merchant', 'hq' or None."""
+    a = (account or '').strip().lower()
+    if not a:
+        return None
+    for m in get_all_merchants():
+        if m['id'] != exclude_mid and m.get('account', '').lower() == a:
+            return 'merchant'
+    for h in get_all_hqs():
+        if h['id'] != exclude_hq and h.get('account', '').lower() == a:
+            return 'hq'
+    return None
+
+def add_hq(name, account, password=None):
+    with _hq_lock:
+        hqs = _load_hqs()
+        h = {
+            'id'      : str(uuid.uuid4()),
+            'name'    : name,
+            'account' : account,
+            'password': hash_pw(password) if password else DEFAULT_PW,
+        }
+        hqs.append(h)
+        _save_hqs(hqs)
+    return h
+
+def update_hq(hid, name=None, account=None, password=None):
+    """Edit an HQ.  `password` is optional and a blank one is not a password:
+    the Edit form leaves the field empty to mean "keep the current one", so only
+    a non-empty value re-hashes.  Name, account and password move together in one
+    write — the form has a single Save button, and a half-applied edit (new
+    account saved, new password lost) would be worse than no edit at all."""
+    with _hq_lock:
+        hqs = _load_hqs()
+        for h in hqs:
+            if h['id'] == hid:
+                if name is not None:
+                    h['name'] = name
+                if account is not None:
+                    h['account'] = account
+                if password:
+                    h['password'] = hash_pw(password)
+                _save_hqs(hqs)
+                return h
+    return None
+
+def delete_hq(hid):
+    """Remove the HQ and release every merchant it held — the merchants themselves stay."""
+    with _hq_lock:
+        hqs = _load_hqs()
+        new = [h for h in hqs if h['id'] != hid]
+        if len(new) == len(hqs):
+            return False
+        _save_hqs(new)
+    with _m_lock:
+        ms      = _load_ms()
+        touched = False
+        for m in ms:
+            if m.get('hq_id') == hid:
+                m.pop('hq_id', None)
+                touched = True
+        if touched:
+            _save_ms(ms)
+    return True
+
+def bind_merchant_to_hq(mid, hid):
+    """Bind one merchant under an HQ. Returns (ok, error, current_hq_id)."""
+    with _m_lock:
+        ms = _load_ms()
+        for m in ms:
+            if m['id'] == mid:
+                cur = m.get('hq_id')
+                if cur == hid:
+                    return True, None, hid          # already there — idempotent
+                if cur:
+                    return False, 'already_bound', cur
+                m['hq_id'] = hid
+                _save_ms(ms)
+                return True, None, hid
+    return False, 'merchant_not_found', None
+
+def unbind_merchant(mid, hid=None):
+    """Release a merchant. With hid given, only if it is that HQ's."""
+    with _m_lock:
+        ms = _load_ms()
+        for m in ms:
+            if m['id'] == mid:
+                if not m.get('hq_id'):
+                    return True                     # nothing bound — idempotent
+                if hid and m['hq_id'] != hid:
+                    return False                    # belongs to a different HQ
+                m.pop('hq_id', None)
+                _save_ms(ms)
+                return True
+    return False
+
 # ── Admin sessions ─────────────────────────────────────────────────────────────
 _admin_sessions = set()
 _as_lock        = threading.Lock()
@@ -601,6 +742,21 @@ def new_merch_session(mid):
 
 def check_merch_session(t):
     with _ms_sess_lock: return _merch_sessions.get(t) if t else None
+
+# ── HQ sessions ────────────────────────────────────────────────────────────────
+# Kept apart from merchant sessions so an HQ token can never be mistaken for a
+# merchant token: the store an HQ is looking at comes from the X-Store header,
+# checked against that HQ's own members on every request.
+_hq_sessions  = {}   # token → hq_id
+_hq_sess_lock = threading.Lock()
+
+def new_hq_session(hid):
+    t = str(uuid.uuid4())
+    with _hq_sess_lock: _hq_sessions[t] = hid
+    return t
+
+def check_hq_session(t):
+    with _hq_sess_lock: return _hq_sessions.get(t) if t else None
 
 # ── Business day helpers ───────────────────────────────────────────────────────
 # Sync always uses 06:00 – next day 05:59 (MYT, UTC+8) regardless of merchant.
@@ -1538,6 +1694,203 @@ def run_payment_report(merchant, start, end):
         },
     }
 
+# ── HQ aggregation ─────────────────────────────────────────────────────────────
+# Each store is aggregated by its OWN dayStartHour first (run_report does that), so a
+# 06:00 store and a 00:00 store both land on the right calendar date before they are
+# added together. Nothing here talks to Pospal directly: it reuses the per-merchant
+# reports, so an HQ view costs exactly what opening those stores one by one would.
+HQ_WORKERS = 4      # stores in parallel; each run_report already uses 5 threads inside
+
+_REPORT_FIELDS = ('crossSales', 'discount', 'rounding', 'netAmountExclusive', 'tax',
+                  'charges', 'totalSales', 'crossSalesInclu', 'netSalesWithCharges', 'netTotal')
+
+def _blank_report_row(d):
+    row = {'date': d, 'txCount': 0}
+    for k in _REPORT_FIELDS:
+        row[k] = 0
+    return row
+
+def _hq_gather(fn, merchants, start, end, tag):
+    """Run fn(merchant, start, end) over the stores; drop (and log) the ones that fail.
+    Results come back in `merchants` order so columns and sheets stay stable."""
+    out = {}
+    with ThreadPoolExecutor(max_workers=HQ_WORKERS) as ex:
+        futs = {ex.submit(fn, m, start, end): m for m in merchants}
+        for fut in as_completed(futs):
+            m = futs[fut]
+            try:
+                out[m['id']] = fut.result()
+            except Exception as e:
+                print(f'  [{tag}] {m.get("name","?")}: {e}')
+    return [(m, out[m['id']]) for m in merchants if m['id'] in out]
+
+def run_report_hq(merchants, start, end):
+    """Sales report summed across an HQ's stores. Same row shape as run_report."""
+    all_dates = dates_between(start, end)
+    rows_map  = {d: _blank_report_row(d) for d in all_dates}
+    for _m, (rows, _total) in _hq_gather(run_report, merchants, start, end, 'hq report'):
+        for row in rows:
+            acc = rows_map.get(row['date'])
+            if acc is None:
+                continue
+            acc['txCount'] += int(row['txCount'] or 0)
+            for k in _REPORT_FIELDS:
+                acc[k] = r2(acc[k] + row[k])
+    rows  = [rows_map[d] for d in all_dates]
+    total = _blank_report_row('TOTAL')
+    for row in rows:
+        total['txCount'] += row['txCount']
+        for k in _REPORT_FIELDS:
+            total[k] = r2(total[k] + row[k])
+    return rows, total
+
+def run_payment_report_hq(merchants, start, end):
+    """Payment report summed across stores, merged by payment-method NAME.
+
+    Pay codes are per-merchant: one store's payCode_5 may be GrabFood and another's
+    Boost, so adding by code would silently mix unrelated methods. The displayed name
+    is both what the merchant recognises and what the column is labelled with, so the
+    name is the key — and the returned column 'code' is that name, which keeps the
+    page's byCode[col.code] lookup working unchanged.
+    """
+    all_dates  = dates_between(start, end)
+    rows_map   = {d: {'date': d, 'txCount': 0, 'byCode': {}, 'total': 0} for d in all_dates}
+    names      = []      # ordered by first appearance, for a stable column order
+    cash_names = set()   # whatever payCode_1 is called in any store — sorts first
+
+    for _m, rep in _hq_gather(run_payment_report, merchants, start, end, 'hq payment'):
+        code2name = {c['code']: c['name'] for c in rep['columns']}
+        for c in rep['columns']:
+            if c['code'] == 'payCode_1':
+                cash_names.add(c['name'])
+            if c['name'] not in names:
+                names.append(c['name'])
+        for row in rep['rows']:
+            acc = rows_map.get(row['date'])
+            if acc is None:
+                continue
+            acc['txCount'] += int(row['txCount'] or 0)
+            for code, amt in row['byCode'].items():
+                n = code2name.get(code, code)
+                acc['byCode'][n] = r2(acc['byCode'].get(n, 0) + amt)
+
+    names.sort(key=lambda n: (0 if n in cash_names else 1, n))
+    rows = []
+    for d in all_dates:
+        acc = rows_map[d]
+        acc['total'] = r2(sum(acc['byCode'].values()))
+        rows.append(acc)
+
+    total_by, total_tx = {}, 0
+    for row in rows:
+        total_tx += row['txCount']
+        for n, amt in row['byCode'].items():
+            total_by[n] = r2(total_by.get(n, 0) + amt)
+
+    return {
+        'columns': [{'code': n, 'name': n} for n in names],
+        'rows'   : rows,
+        'total'  : {'date': 'TOTAL', 'txCount': total_tx, 'byCode': total_by,
+                    'total': r2(sum(total_by.values()))},
+    }
+
+def collect_orders_hq(merchants, start, end):
+    """Every store's tickets in one list, newest first, each tagged with its store.
+
+    Returns (tickets, payMethods). Pay codes are rewritten to the store's own method
+    NAME and payMethods comes back as an identity map, because payCode_5 means a
+    different method in each store: left as raw codes the page would label a Boost
+    payment as GrabFood, and one entry in the pay filter would stand for two
+    unrelated methods. Matching on the name is also what merges them properly —
+    picking "Cash" in the filter then means cash at every store.
+    """
+    def one(m):
+        mid        = m['id']
+        start_hour = int(m.get('dayStartHour', 6))
+        yesterday  = str(current_business_date(start_hour) - timedelta(days=1))
+        methods    = dict(fetch_pay_methods(m) or {})
+        methods.update(m.get('payOverrides', {}))
+        rows = []
+        for d in dates_between(start, end):
+            for t in collect_day_tickets(m, d, cache_only=d < yesterday):
+                t = dict(t)                 # copy: today's tickets are the live _mem objects
+                t['storeId']   = mid
+                t['storeName'] = m.get('name', '')
+                # Receipt uids only run unique within one merchant, so in the
+                # aggregate view the store has to be part of the key — the page
+                # uses uidStr as its ticket id and posts it back on export, which
+                # is how /orders/export tells two stores' same-numbered tickets apart.
+                t['uidStr']    = f"{mid}:{t.get('uid') or ''}"
+                uid = t.get('customerUid')
+                if uid:
+                    us = str(int(uid))
+                    t['customerUidStr'] = us
+                    c = cached_customer(mid, us, CUST_NAME_TTL)
+                    if c is not None:
+                        t['customerName'] = c.get('name') or ''
+                if t.get('payments'):
+                    t['payments'] = [dict(p, code=pay_name(p.get('code') or 'unknown', methods))
+                                     for p in t['payments']]
+                rows.append(t)
+        return rows
+
+    tickets = []
+    with ThreadPoolExecutor(max_workers=HQ_WORKERS) as ex:
+        futs = {ex.submit(one, m): m for m in merchants}
+        for fut in as_completed(futs):
+            m = futs[fut]
+            try:
+                tickets.extend(fut.result())
+            except Exception as e:
+                print(f'  [hq orders] {m.get("name","?")}: {e}')
+    tickets.sort(key=lambda t: t.get('datetime', ''), reverse=True)
+    names = sorted({p['code'] for t in tickets for p in (t.get('payments') or [])})
+    return tickets, {n: n for n in names}
+
+def _safe_file_label(name, fallback='merchant'):
+    s = ''.join(c for c in (name or '') if c.isascii() and c not in r'\/:"*?<>|')
+    return s.strip().replace(' ', '_') or fallback
+
+def build_export_hq(builder, merchants, start, end, **opts):
+    """Run one of the AutoCount/SQL builders over every store and stack the rows.
+
+    Each part comes from the same builder, so the columns line up exactly: the first
+    file is kept whole (header, widths, styles) and the others' data rows are appended
+    under it. All six builders emit plain data rows with no total line, which is what
+    makes stacking correct.
+
+    Reading the bytes back is deliberate. It leaves every builder untouched, and those
+    are the part that must keep producing byte-identical files for a single store —
+    rewriting them to hand back rows instead would put six accounting exports at risk
+    to save one load_workbook call per store.
+    """
+    import openpyxl
+    parts = []
+    for m in merchants:
+        try:
+            parts.append(builder(m, start, end, **opts))
+        except Exception as e:
+            print(f'  [hq export] {m.get("name","?")}: {e}')
+    if not parts:
+        raise RuntimeError('No store produced any rows for this range')
+    if len(parts) == 1:
+        return parts[0]
+    base = openpyxl.load_workbook(io.BytesIO(parts[0]))
+    for raw in parts[1:]:
+        wb = openpyxl.load_workbook(io.BytesIO(raw))
+        for sheet in wb.sheetnames:
+            src = wb[sheet]
+            if sheet in base.sheetnames:
+                dst, first = base[sheet], 2      # skip the repeated header
+            else:
+                dst, first = base.create_sheet(sheet), 1
+            for row in src.iter_rows(min_row=first, values_only=True):
+                if any(v is not None and v != '' for v in row):
+                    dst.append(row)
+    buf = io.BytesIO()
+    base.save(buf)
+    return buf.getvalue()
+
 def dates_between(start, end):
     cur = date.fromisoformat(start)
     fin = date.fromisoformat(end)
@@ -1990,13 +2343,17 @@ def _o_discount(t):
     return _o_r2(total)
 
 
-def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=True):
+def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=True,
+                      store_col=False):
     """
     Generate the Transactions .xlsx for an already-filtered list of tickets.
 
     The caller decides which tickets go in (the page's filters live in the
     browser); this only decides how they are laid out.  detail=True adds a
     second sheet with one row per line item, keyed by Receipt No.
+    store_col=True appends each ticket's storeName, for an HQ exporting several
+    stores at once — receipt numbers only run unique within one merchant, so
+    without it two stores' rows cannot be told apart.
     Returns bytes of the xlsx file.
     """
     try:
@@ -2060,6 +2417,8 @@ def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=Tru
     # The remark typed into Pospal on the ticket itself -- last, so the money
     # columns keep their positions for anyone with a saved template.
     HEADERS.append('Remark'); WIDTHS.append(30); ALIGNS.append(left)
+    if store_col:
+        HEADERS.append('Store'); WIDTHS.append(22); ALIGNS.append(left)
     write_header(ws, HEADERS, WIDTHS, ALIGNS)
 
     NUM_FROM = 8   # column 8 onward is money, except the trailing Payment column
@@ -2084,6 +2443,8 @@ def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=Tru
         if pay_cols:
             vals.append(pay_text(t))
         vals.append((t.get('remark') or '').strip())
+        if store_col:
+            vals.append(t.get('storeName') or '')
 
         for ci, v in enumerate(vals, 1):
             c = ws.cell(row=row, column=ci, value=v)
@@ -2155,6 +2516,8 @@ def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=Tru
               'Qty', 'Unit Price', 'Total', 'Discount', 'Item Remark']
         W2 = [sn_w, 12, 9, 38, 16, 7, 12, 13, 11, 28]
         A2 = [left, left, center, left, left, center, right, right, right, left]
+        if store_col:
+            H2.append('Store'); W2.append(22); A2.append(left)
         write_header(ws2, H2, W2, A2)
 
         r2row = 2
@@ -2180,6 +2543,8 @@ def build_orders_xlsx(merchant, tickets, pay_methods, detail=False, pay_cols=Tru
                 vals = [sn, d, ttype, i.get('name') or '',
                         i.get('productBarcode') or '', q, unit, amt, dis if dis > 0 else 0.0,
                         (i.get('remark') or '').strip()]
+                if store_col:
+                    vals.append(t.get('storeName') or '')
                 for ci, v in enumerate(vals, 1):
                     c = ws2.cell(row=r2row, column=ci, value=v)
                     if ci == 2:
@@ -2858,7 +3223,88 @@ class Handler(BaseHTTPRequestHandler):
         return check_admin_session(self._bearer())
 
     def _merch_auth(self):
-        return check_merch_session(self._bearer())  # returns mid or None
+        """The one merchant this request acts on, or None.
+
+        A merchant token resolves to its own merchant. An HQ token resolves to the
+        store named by the X-Store header — but only after checking that store is
+        one of that HQ's own, so an HQ can never read a merchant it does not hold.
+        With no store selected (the aggregate view) this returns None on purpose:
+        endpoints that aggregate test _hq_auth() first, and the ones that cannot
+        aggregate (one merchant's invoice settings, ads, App-Key usage) then refuse
+        the request instead of silently answering for an arbitrary store.
+        """
+        t   = self._bearer()
+        mid = check_merch_session(t)
+        if mid:
+            return mid
+        hid = check_hq_session(t)
+        if hid:
+            sel = (self.headers.get('X-Store') or '').strip()
+            if sel and sel.lower() != 'all':
+                if any(m['id'] == sel for m in hq_stores(hid)):
+                    return sel
+        return None
+
+    def _hq_auth(self):
+        """(hq_id, stores) when this request is an HQ viewing ALL its stores, else (None, None).
+
+        Call it before _merch_auth() in any endpoint that can aggregate; a single
+        store picked in the selector falls through to _merch_auth(), which answers
+        exactly as it does for that merchant's own login.
+        """
+        hid = check_hq_session(self._bearer())
+        if not hid:
+            return None, None
+        sel = (self.headers.get('X-Store') or '').strip()
+        if sel and sel.lower() != 'all':
+            return None, None
+        return hid, hq_stores(hid)
+
+    def _scope(self):
+        """Shared opening for endpoints that can aggregate: (hq_id, stores, merchant).
+
+        hq_id set → the aggregate view, over `stores`; merchant is None.
+        hq_id None → one merchant (its own login, or an HQ with a store selected);
+        `stores` is that single merchant, so callers can take either path.
+        On no access the error response is already sent and this returns None.
+        """
+        hid, stores = self._hq_auth()
+        if hid:
+            if not stores:
+                self._json({'ok': False, 'error': 'No stores are bound to this HQ yet'}, 400)
+                return None
+            return hid, stores, None
+        mid = self._merch_auth()
+        if not mid:
+            self._json({'ok': False, 'error': 'Not logged in'}, 401); return None
+        merchant = get_merchant(mid)
+        if not merchant:
+            self._json({'ok': False, 'error': 'Merchant not found'}, 404); return None
+        return None, [merchant], merchant
+
+    def _hq_blocked(self, what='This export'):
+        """AutoCount / SQL Accounting are off for an HQ login, whichever store is picked.
+
+        Those builders number documents per merchant — JVPOSPAL<date>01 for a journal,
+        POS <receipt no.> for an invoice — and receipt numbers only run unique inside
+        one store, so an HQ's accounting exports still need a numbering rule of their
+        own before they can be trusted in AutoCount. Until that is settled the whole
+        feature stays off here. Hiding the buttons alone would not do it: the URL
+        would still answer. 403 rather than 401, so the page shows the message instead
+        of treating it as a dead session.
+        """
+        if check_hq_session(self._bearer()):
+            self._json({'ok': False, 'hqBlocked': True,
+                        'error': f'{what} is not available for an HQ account yet. '
+                                 f'Sign in with the store\'s own account to use it.'}, 403)
+            return True
+        return False
+
+    def _scope_name(self, hid, merchant):
+        """What to call this scope in a file name or a sheet title."""
+        if hid:
+            return (get_hq(hid) or {}).get('name') or 'HQ'
+        return merchant.get('name') or merchant.get('account') or 'merchant'
 
     def _json(self, data, code=200, no_store=False):
         body = json.dumps(data, ensure_ascii=False).encode()
@@ -2935,7 +3381,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type,Authorization')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Store')
         self.end_headers()
 
     # ── GET ────────────────────────────────────────────────────────────────────
@@ -2973,6 +3419,34 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Merchant API ───────────────────────────────────────────────────────
         if pt == '/api/merchant/me':
+            # An HQ answers here too — this is how a reloaded page learns it is an HQ,
+            # which stores it holds, and which one the selector should show.
+            hid = check_hq_session(self._bearer())
+            if hid:
+                h = get_hq(hid)
+                if not h:
+                    self._json({'ok': False, 'error': 'Not logged in'}, 401); return
+                stores = hq_stores(hid)
+                sel    = (self.headers.get('X-Store') or '').strip()
+                cur    = None
+                if sel and sel.lower() != 'all':
+                    cur = next((s for s in stores if s['id'] == sel), None)
+                    if not cur:
+                        # Say so rather than quietly answering for ALL: a stale pick
+                        # (the store was unbound) would otherwise show HQ totals under
+                        # one store's name. The page clears its pick on this.
+                        self._json({'ok': False, 'error': 'That store is no longer under this HQ',
+                                    'badStore': True}, 403)
+                        return
+                self._json({'ok': True, 'isHq': True, 'hqName': h['name'],
+                            'name'    : cur['name'] if cur else h['name'],
+                            'account' : (cur or h).get('account', ''),
+                            'store'   : cur['id'] if cur else '',
+                            # Member QR is one merchant's portal — never shown for ALL.
+                            'member_portal': bool(cur.get('member_portal', False)) if cur else False,
+                            'stores'  : [{'id': s['id'], 'name': s['name'],
+                                          'account': s.get('account', '')} for s in stores]})
+                return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -3005,10 +3479,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'message': str(e)}, 503)
 
         elif pt == '/api/merchant/invoice-settings':
-            mid = self._merch_auth()
-            if not mid:
+            # An HQ keeps its own settings file, keyed by its id just like a
+            # merchant's: the aggregate exports are the HQ's own documents, and one
+            # of its stores' debtor codes would be the wrong default for all of them.
+            hid, _stores = self._hq_auth()
+            sid = hid or self._merch_auth()
+            if not sid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            self._json({'ok': True, 'settings': _load_inv_settings(mid)})
+            self._json({'ok': True, 'settings': _load_inv_settings(sid)})
 
         elif pt == '/api/merchant/customer':
             mid = self._merch_auth()
@@ -3033,24 +3511,44 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': str(ex)}, 503)
 
         elif pt == '/api/merchant/report':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
                 self._json({'ok': False, 'error': 'start and end required'}, 400); return
             try:
-                rows, total = run_report(merchant, start, end)
-                self._json({'ok': True, 'rows': rows, 'total': total})
+                rows, total = (run_report_hq(stores, start, end) if hid
+                               else run_report(merchant, start, end))
+                self._json({'ok': True, 'rows': rows, 'total': total,
+                            'storeCount': len(stores) if hid else None})
             except Exception as ex:
                 traceback.print_exc()
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/orders':
+            hid, stores = self._hq_auth()
+            if hid:
+                if not stores:
+                    self._json({'ok': False, 'error': 'No stores are bound to this HQ yet'}, 400); return
+                start = qs.get('start', [''])[0]
+                end   = qs.get('end',   [''])[0]
+                if not start or not end:
+                    self._json({'ok': False, 'error': 'start and end required'}, 400); return
+                try:
+                    tickets, pay_methods = collect_orders_hq(stores, start, end)
+                    # No quota figures for the aggregate view: the meter reads one
+                    # merchant's Pospal allowance, and there is no such thing for
+                    # several at once. Pick a store in the selector to see its meter.
+                    self._json({'ok': True, 'tickets': tickets, 'payMethods': pay_methods,
+                                'isHq': True, 'storeCount': len(stores),
+                                'bizToday': str(current_business_date()),
+                                'serverNow': time.time(), 'quota': None})
+                except Exception as ex:
+                    traceback.print_exc()
+                    self._json({'ok': False, 'error': str(ex)}, 500)
+                return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -3117,12 +3615,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/report/export':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
@@ -3132,7 +3627,8 @@ class Handler(BaseHTTPRequestHandler):
                 from openpyxl.styles import Font, PatternFill, Alignment
                 from openpyxl.utils import get_column_letter
 
-                rows, total = run_report(merchant, start, end)
+                rows, total = (run_report_hq(stores, start, end) if hid
+                               else run_report(merchant, start, end))
 
                 wb = openpyxl.Workbook()
                 ws = wb.active
@@ -3182,7 +3678,7 @@ class Handler(BaseHTTPRequestHandler):
                 buf = io.BytesIO()
                 wb.save(buf)
                 xlsx = buf.getvalue()
-                safe_name = ''.join(c for c in merchant.get('name','') if c.isascii() and c not in r'\/:"*?<>|').strip().replace(' ','_') or merchant.get('account','merchant')
+                safe_name = _safe_file_label(self._scope_name(hid, merchant))
                 fname = f'Sales_{safe_name}_{start}_{end}.xlsx'
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -3195,30 +3691,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/payment-report':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
                 self._json({'ok': False, 'error': 'start and end required'}, 400); return
             try:
-                result = run_payment_report(merchant, start, end)
+                result = (run_payment_report_hq(stores, start, end) if hid
+                          else run_payment_report(merchant, start, end))
                 self._json({'ok': True, **result})
             except Exception as ex:
                 traceback.print_exc()
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/payment-report/export':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
@@ -3228,7 +3719,8 @@ class Handler(BaseHTTPRequestHandler):
                 from openpyxl.styles import Font, PatternFill, Alignment
                 from openpyxl.utils import get_column_letter
 
-                result  = run_payment_report(merchant, start, end)
+                result  = (run_payment_report_hq(stores, start, end) if hid
+                           else run_payment_report(merchant, start, end))
                 columns = result['columns']
                 rows    = result['rows']
                 total   = result['total']
@@ -3290,7 +3782,7 @@ class Handler(BaseHTTPRequestHandler):
                 buf = io.BytesIO()
                 wb.save(buf)
                 xlsx = buf.getvalue()
-                safe_name = ''.join(c for c in merchant.get('name','') if c.isascii() and c not in r'\/:"*?<>|').strip().replace(' ','_') or merchant.get('account','merchant')
+                safe_name = _safe_file_label(self._scope_name(hid, merchant))
                 fname = f'Payment_{safe_name}_{start}_{end}.xlsx'
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -3303,68 +3795,82 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/check-refunds':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, _merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
                 self._json({'ok': False, 'error': 'start and end required'}, 400); return
             refunds = []
-            for bdate in dates_between(start, end):
-                tickets = _from_disk(mid, bdate)
-                if tickets is None:
-                    with _c_lock:
-                        tickets = _mem.get(mid, {}).get(bdate)
-                if not tickets:
-                    continue
-                for t in tickets:
-                    if int(t.get('invalid', 0) or 0) != 0:
+            for m in stores:
+                mid = m['id']
+                for bdate in dates_between(start, end):
+                    tickets = _from_disk(mid, bdate)
+                    if tickets is None:
+                        with _c_lock:
+                            tickets = _mem.get(mid, {}).get(bdate)
+                    if not tickets:
                         continue
-                    if (t.get('ticketType') or '').upper() == 'SELL_RETURN':
-                        raw_dt = t.get('datetime', '')
-                        try:
-                            doc_date = _dt.strptime(raw_dt[:10], '%Y-%m-%d').strftime('%d/%m/%Y')
-                        except Exception:
-                            doc_date = bdate
-                        amt   = round(float(t.get('totalAmount', 0) or 0), 2)
-                        items = [
-                            {'name': i.get('name', ''), 'qty': float(i.get('quantity', 1) or 1)}
-                            for i in (t.get('items') or [])
-                        ]
-                        refunds.append({'sn': t.get('sn', ''), 'date': doc_date, 'amount': amt, 'items': items})
+                    for t in tickets:
+                        if int(t.get('invalid', 0) or 0) != 0:
+                            continue
+                        if (t.get('ticketType') or '').upper() == 'SELL_RETURN':
+                            raw_dt = t.get('datetime', '')
+                            try:
+                                doc_date = _dt.strptime(raw_dt[:10], '%Y-%m-%d').strftime('%d/%m/%Y')
+                            except Exception:
+                                doc_date = bdate
+                            amt   = round(float(t.get('totalAmount', 0) or 0), 2)
+                            items = [
+                                {'name': i.get('name', ''), 'qty': float(i.get('quantity', 1) or 1)}
+                                for i in (t.get('items') or [])
+                            ]
+                            row = {'sn': t.get('sn', ''), 'date': doc_date, 'amount': amt, 'items': items}
+                            if hid:
+                                row['store'] = m.get('name', '')   # receipt nos. repeat across stores
+                            refunds.append(row)
             self._json({'ok': True, 'count': len(refunds), 'refunds': refunds})
 
         elif pt == '/api/merchant/journal-pay-codes':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            # Only the Journal Entry setup reads this, and that export is off for an HQ.
+            if self._hq_blocked('Journal Entry setup'): return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, _merchant = sc
             start = qs.get('start', [''])[0]
             end   = qs.get('end',   [''])[0]
             if not start or not end:
                 self._json({'ok': False, 'error': 'start and end required'}, 400); return
-            pm = fetch_pay_methods(merchant)   # {code: name}
-            seen = []; seen_set = set()
-            for bdate in dates_between(start, end):
-                for t in (collect_day_tickets(merchant, bdate, cache_only=True) or []):
-                    if int(t.get('invalid', 0) or 0) != 0: continue
-                    for p in (t.get('payments') or []):
-                        code = p.get('code') or 'unknown'
-                        if code not in seen_set:
-                            seen_set.add(code)
-                            seen.append({'code': code, 'name': pm.get(code, code)})
-            self._json({'ok': True, 'codes': seen})
+            seen = []; seen_set = set(); clashes = {}
+            for m in stores:
+                pm = fetch_pay_methods(m)   # {code: name}
+                for bdate in dates_between(start, end):
+                    for t in (collect_day_tickets(m, bdate, cache_only=True) or []):
+                        if int(t.get('invalid', 0) or 0) != 0: continue
+                        for p in (t.get('payments') or []):
+                            code = p.get('code') or 'unknown'
+                            name = pm.get(code, code)
+                            if code not in seen_set:
+                                seen_set.add(code)
+                                seen.append({'code': code, 'name': name})
+                                clashes[code] = {name}
+                            elif name not in clashes[code]:
+                                # The same code is a different method in another store.
+                                # The journal maps codes to accounts, so one account
+                                # would cover both — show both names rather than pick
+                                # whichever store was read first.
+                                clashes[code].add(name)
+                                row = next(c for c in seen if c['code'] == code)
+                                row['name'] = ' / '.join(sorted(clashes[code]))
+                                row['clash'] = True
+            self._json({'ok': True, 'codes': seen, 'isHq': bool(hid)})
 
         elif pt == '/api/merchant/export-ar':
-            mid = self._merch_auth()
-            if not mid:
-                self._json({'ok': False, 'error': 'Not logged in'}, 401); return
-            merchant = get_merchant(mid)
-            if not merchant:
-                self._json({'ok': False, 'error': 'Merchant not found'}, 404); return
+            if self._hq_blocked('AutoCount / SQL Accounting export'): return
+            sc = self._scope()
+            if not sc: return
+            hid, stores, merchant = sc
             start       = qs.get('start',       [''])[0]
             end         = qs.get('end',         [''])[0]
             fmt         = qs.get('format',      ['autocount'])[0].lower()
@@ -3381,43 +3887,41 @@ class Handler(BaseHTTPRequestHandler):
             if not start or not end:
                 self._json({'ok': False, 'error': 'start and end required'}, 400); return
             try:
+                # One store or an HQ: the same six builders either way — the HQ path
+                # runs each store through the builder and stacks the rows. An override
+                # typed on the page (debtorCode, accounts) applies to every store;
+                # left blank, each store keeps its own default.
+                def _build(builder, **opts):
+                    return (build_export_hq(builder, stores, start, end, **opts) if hid
+                            else builder(merchant, start, end, **opts))
+
                 if fmt == 'autocount':
-                    data = build_ar_invoice_autocount(merchant, start, end,
-                                                      debtor_code=debtor_code,
-                                                      acc_no=acc_no, cod=cod,
-                                                      inclusive_tax=inclusive_tax)
+                    data  = _build(build_ar_invoice_autocount,
+                                   debtor_code=debtor_code, acc_no=acc_no, cod=cod,
+                                   inclusive_tax=inclusive_tax)
                     fname = f'AR_Invoice_{start}_to_{end}.xlsx'
                 elif fmt == 'journal':
-                    data  = build_journal_entry_autocount(merchant, start, end,
-                                                          cash_acc=cash_acc,
-                                                          bank_acc=bank_acc,
-                                                          sales_acc=sales_acc,
-                                                          payment_map=payment_map)
+                    data  = _build(build_journal_entry_autocount,
+                                   cash_acc=cash_acc, bank_acc=bank_acc,
+                                   sales_acc=sales_acc, payment_map=payment_map)
                     fname = f'Journal_Entry_{start}_to_{end}.xlsx'
                 elif fmt == 'sales':
-                    data  = build_sales_invoice_autocount(merchant, start, end,
-                                                          debtor_code=debtor_code,
-                                                          debtor_name=debtor_name,
-                                                          cod=cod)
+                    data  = _build(build_sales_invoice_autocount,
+                                   debtor_code=debtor_code, debtor_name=debtor_name, cod=cod)
                     fname = f'Sales_Invoice_{start}_to_{end}.xlsx'
                 elif fmt == 'sql_customer':
-                    data  = build_customer_invoice_sql(merchant, start, end,
-                                                       debtor_code=debtor_code,
-                                                       acc_no=acc_no, cod=cod,
-                                                       inclusive_tax=inclusive_tax)
+                    data  = _build(build_customer_invoice_sql,
+                                   debtor_code=debtor_code, acc_no=acc_no, cod=cod,
+                                   inclusive_tax=inclusive_tax)
                     fname = f'SQL_Customer_Invoice_{start}_to_{end}.xlsx'
                 elif fmt == 'sql_journal':
-                    data  = build_journal_entry_sql(merchant, start, end,
-                                                    cash_acc=cash_acc,
-                                                    bank_acc=bank_acc,
-                                                    sales_acc=sales_acc,
-                                                    payment_map=payment_map)
+                    data  = _build(build_journal_entry_sql,
+                                   cash_acc=cash_acc, bank_acc=bank_acc,
+                                   sales_acc=sales_acc, payment_map=payment_map)
                     fname = f'SQL_Journal_Entry_{start}_to_{end}.xlsx'
                 elif fmt == 'sql_sales':
-                    data  = build_sales_invoice_sql(merchant, start, end,
-                                                    debtor_code=debtor_code,
-                                                    debtor_name=debtor_name,
-                                                    cod=cod)
+                    data  = _build(build_sales_invoice_sql,
+                                   debtor_code=debtor_code, debtor_name=debtor_name, cod=cod)
                     fname = f'SQL_Sales_Invoice_{start}_to_{end}.xlsx'
                 else:
                     self._json({'ok': False, 'error': f'Unknown format: {fmt}'}, 400); return
@@ -3433,6 +3937,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': False, 'error': str(ex)}, 500)
 
         elif pt == '/api/merchant/usage':
+            hid, stores = self._hq_auth()
+            if hid:
+                # The quota meter reads ONE merchant's Pospal allowance; several
+                # stores have no single number, and querying each one would itself
+                # cost a call per store. Answer with an empty reading so the page
+                # hides the meter — a 401 here would look like a dead session and
+                # bounce the HQ back to the login page.
+                self._json({'ok': True, 'isHq': True, 'quota': None,
+                            'cachedDays'   : max([cached_count(s['id']) for s in stores] or [0]),
+                            'apiCallsToday': None, 'apiCallsLimit': None,
+                            'apiCallsLeft' : None, 'source': 'none',
+                            'cacheAgeSecs' : None, 'cooldownSecs': 0}, no_store=True)
+                return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -3523,14 +4040,28 @@ class Handler(BaseHTTPRequestHandler):
             if not self._admin_auth():
                 self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
             ms = get_all_merchants()
+            hq_names = {h['id']: h['name'] for h in get_all_hqs()}
             # Don't expose password hash or appKey, but include hasAppKey flag
             safe = [{'id': m['id'], 'name': m['name'], 'account': m.get('account',''),
                      'appId': m['appId'], 'debtorCode': m.get('debtorCode',''),
                      'dayStartHour': int(m.get('dayStartHour', 6)),
                      'hasAppKey': bool(m.get('appKey','')),
                      'member_portal': bool(m.get('member_portal', False)),
-                     'join_member': bool(m.get('join_member', False))} for m in ms]
+                     'join_member': bool(m.get('join_member', False)),
+                     'hqId': m.get('hq_id', ''),
+                     'hqName': hq_names.get(m.get('hq_id'), '')} for m in ms]
             self._json({'ok': True, 'merchants': safe})
+
+        elif pt == '/api/admin/hqs':
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            out = []
+            for h in get_all_hqs():
+                out.append({'id': h['id'], 'name': h['name'], 'account': h.get('account', ''),
+                            'stores': [{'id': s['id'], 'name': s['name'],
+                                        'account': s.get('account', '')}
+                                       for s in hq_stores(h['id'])]})
+            self._json({'ok': True, 'hqs': out})
 
         elif pt.startswith('/api/admin/merchants/') and pt.endswith('/appkey'):
             # ONE merchant's App Key, for the Edit modal's Show button. The list
@@ -3803,10 +4334,20 @@ class Handler(BaseHTTPRequestHandler):
             account = body.get('account', '').strip()
             pw      = body.get('password', '')
             m       = get_merchant_by_account(account)
-            if not m or m.get('password') != hash_pw(pw):
+            if m:
+                if m.get('password') != hash_pw(pw):
+                    self._json({'ok': False, 'error': 'Wrong username or password'}, 401); return
+                token = new_merch_session(m['id'])
+                self._json({'ok': True, 'token': token, 'name': m['name']}); return
+            # Same login box serves HQ accounts; add_merchant/add_hq keep the two
+            # namespaces free of collisions, so at most one of them can match.
+            h = get_hq_by_account(account)
+            if not h or h.get('password') != hash_pw(pw):
                 self._json({'ok': False, 'error': 'Wrong username or password'}, 401); return
-            token = new_merch_session(m['id'])
-            self._json({'ok': True, 'token': token, 'name': m['name']})
+            token = new_hq_session(h['id'])
+            self._json({'ok': True, 'token': token, 'name': h['name'], 'isHq': True,
+                        'stores': [{'id': s['id'], 'name': s['name'], 'account': s.get('account', '')}
+                                   for s in hq_stores(h['id'])]})
 
         # ── Member-portal home-page ads: upload (raw image bytes) ─────────────
         elif pt == '/api/merchant/ads':
@@ -3925,11 +4466,61 @@ class Handler(BaseHTTPRequestHandler):
             day_start_hour = max(0, min(23, int(body.get('dayStartHour', 6) or 6)))
             if not name or not account or not aid or not akey:
                 self._json({'ok': False, 'error': 'name, account, appId, appKey required'}, 400); return
-            # Check duplicate account
-            if get_merchant_by_account(account):
-                self._json({'ok': False, 'error': f'Account "{account}" already exists'}, 400); return
+            # Duplicate check spans HQs too — one login box serves both
+            taken = account_taken(account)
+            if taken:
+                self._json({'ok': False,
+                            'error': f'Account "{account}" is already used by '
+                                     f'{"an HQ" if taken == "hq" else "a merchant"}'}, 400); return
             m = add_merchant(name, account, aid, akey, pw, debtor_code, day_start_hour)
             self._json({'ok': True, 'merchant': {'id': m['id'], 'name': m['name'], 'account': m['account']}})
+
+        # ── Admin: HQ accounts ─────────────────────────────────────────────────
+        elif pt == '/api/admin/hqs':
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            body    = self._body()
+            name    = (body.get('name') or '').strip()
+            account = (body.get('account') or '').strip()
+            pw      = (body.get('password') or '123456').strip() or '123456'
+            if not name or not account:
+                self._json({'ok': False, 'error': 'name and account required'}, 400); return
+            taken = account_taken(account)
+            if taken:
+                self._json({'ok': False,
+                            'error': f'Account "{account}" is already used by '
+                                     f'{"an HQ" if taken == "hq" else "a merchant"}'}, 400); return
+            h = add_hq(name, account, pw)
+            print(f'  [admin] HQ created: {account}')
+            self._json({'ok': True, 'hq': {'id': h['id'], 'name': h['name'], 'account': h['account']}})
+
+        elif pt.startswith('/api/admin/hqs/') and pt.endswith('/bind'):
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            hid = pt[len('/api/admin/hqs/'):-len('/bind')]
+            if not get_hq(hid):
+                self._json({'ok': False, 'error': 'HQ not found'}, 404); return
+            mid = (self._body().get('mid') or '').strip()
+            ok, err, cur = bind_merchant_to_hq(mid, hid)
+            if ok:
+                print(f'  [admin] merchant {mid} bound to HQ {hid}')
+                self._json({'ok': True}); return
+            if err == 'already_bound':
+                owner = (get_hq(cur) or {}).get('name') or 'another HQ'
+                self._json({'ok': False, 'error': f'This merchant is already bound to "{owner}". '
+                                                  f'Unbind it there first.'}, 409); return
+            self._json({'ok': False, 'error': 'Merchant not found'}, 404)
+
+        elif pt.startswith('/api/admin/hqs/') and pt.endswith('/unbind'):
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            hid = pt[len('/api/admin/hqs/'):-len('/unbind')]
+            mid = (self._body().get('mid') or '').strip()
+            if unbind_merchant(mid, hid):
+                print(f'  [admin] merchant {mid} unbound from HQ {hid}')
+                self._json({'ok': True})
+            else:
+                self._json({'ok': False, 'error': 'Merchant is not bound to this HQ'}, 409)
 
         # ── Admin: reset merchant password ─────────────────────────────────────
         elif pt.startswith('/api/merchants/') and pt.endswith('/reset-password'):
@@ -3957,11 +4548,12 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Merchant invoice settings (server-side persistence) ───────────────
         elif pt == '/api/merchant/invoice-settings':
-            mid = self._merch_auth()
-            if not mid:
+            hid, _stores = self._hq_auth()     # an HQ saves to its own file — see the GET
+            sid = hid or self._merch_auth()
+            if not sid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
             try:
-                _save_inv_settings(mid, self._body())
+                _save_inv_settings(sid, self._body())
                 self._json({'ok': True})
             except Exception as ex:
                 self._json({'ok': False, 'error': str(ex)}, 400)
@@ -3972,6 +4564,7 @@ class Handler(BaseHTTPRequestHandler):
         # on disk: the upload lives only for this request. With ?check=1 only the
         # category -> ItemGroup codes come back, for the merchant to look over.
         elif pt == '/api/merchant/item-master':
+            if self._hq_blocked('AutoCount Item Master'): return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -4011,6 +4604,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── AutoCount Item Master: save the merchant's ItemGroup codes ─────────
         elif pt == '/api/merchant/item-groups':
+            if self._hq_blocked('AutoCount Item Master'): return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -4039,6 +4633,15 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Member names for the orders table (filled in after the rows render) ──
         elif pt == '/api/merchant/customers':
+            hid, _stores = self._hq_auth()
+            if hid:
+                # Member uids are per-merchant, so across stores there is no one
+                # merchant to look them up against — and doing it store by store
+                # would spend a Pospal call per store for a name. The aggregate
+                # view keeps the names already in cache (collect_orders_hq fills
+                # those in) and asks for no more. Pick a store for live lookups.
+                self._json({'ok': True, 'names': {}, 'isHq': True}, no_store=True)
+                return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -4054,6 +4657,43 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Transactions export — POST because the page sends the filtered uid list
         elif pt == '/api/merchant/orders/export':
+            hid, stores = self._hq_auth()
+            if hid:
+                if not stores:
+                    self._json({'ok': False, 'error': 'No stores are bound to this HQ yet'}, 400); return
+                try:
+                    body  = self._body()
+                    start = (body.get('start') or '').strip()
+                    end   = (body.get('end')   or '').strip()
+                    if not start or not end:
+                        self._json({'ok': False, 'error': 'start and end required'}, 400); return
+                    uids = set(str(u) for u in (body.get('uids') or []))
+                    if not uids:
+                        self._json({'ok': False, 'error': 'No transactions to export'}, 400); return
+                    # Same read as the aggregate orders route — cache-only before
+                    # today — so the uids the page sent match on "<storeId>:<uid>".
+                    tickets, pay_methods = collect_orders_hq(stores, start, end)
+                    picked = [t for t in tickets if t.get('uidStr') in uids]
+                    picked.sort(key=lambda t: t.get('datetime', ''))   # oldest first, like a ledger
+                    if not picked:
+                        self._json({'ok': False, 'error': 'No transactions to export'}, 400); return
+                    xlsx = build_orders_xlsx(
+                        None, picked, pay_methods,
+                        detail=bool(body.get('detail')),
+                        pay_cols=body.get('payCols', True) is not False,
+                        store_col=True,
+                    )
+                    fname = f'Transactions_{_safe_file_label(self._scope_name(hid, None))}_{start}_{end}.xlsx'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                    self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+                    self.send_header('Content-Length', len(xlsx))
+                    self.end_headers()
+                    self.wfile.write(xlsx)
+                except Exception as ex:
+                    traceback.print_exc()
+                    self._json({'ok': False, 'error': str(ex)}, 500)
+                return
             mid = self._merch_auth()
             if not mid:
                 self._json({'ok': False, 'error': 'Not logged in'}, 401); return
@@ -4169,11 +4809,35 @@ class Handler(BaseHTTPRequestHandler):
     # ── PUT ────────────────────────────────────────────────────────────────────
     def do_PUT(self):
         pt = urlparse(self.path).path
-        if pt.startswith('/api/merchants/'):
+        if pt.startswith('/api/admin/hqs/'):
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            hid     = pt[len('/api/admin/hqs/'):]
+            body    = self._body()
+            name    = (body.get('name') or '').strip()
+            account = (body.get('account') or '').strip()
+            if not name or not account:
+                self._json({'ok': False, 'error': 'name and account required'}, 400); return
+            taken = account_taken(account, exclude_hq=hid)
+            if taken:
+                self._json({'ok': False,
+                            'error': f'Account "{account}" is already used by '
+                                     f'{"an HQ" if taken == "hq" else "a merchant"}'}, 400); return
+            h = update_hq(hid, name, account, (body.get('password') or '').strip())
+            if h: self._json({'ok': True, 'hq': {'id': h['id'], 'name': h['name'], 'account': h['account']}})
+            else: self._json({'ok': False, 'error': 'HQ not found'}, 404)
+        elif pt.startswith('/api/merchants/'):
             if not self._admin_auth():
                 self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
             mid  = pt[len('/api/merchants/'):]
             body = self._body()
+            # Merchants and HQs share one login box: letting a merchant take an HQ's
+            # account would shadow that HQ — the login checks merchants first and it
+            # could never sign in again.
+            acct = (body.get('account') or '').strip()
+            if acct and account_taken(acct, exclude_mid=mid) == 'hq':
+                self._json({'ok': False,
+                            'error': f'Account "{acct}" is already used by an HQ'}, 400); return
             dsh  = body.get('dayStartHour')
             dsh  = max(0, min(23, int(dsh))) if dsh is not None else None
             mp   = body.get('member_portal')
@@ -4223,7 +4887,14 @@ class Handler(BaseHTTPRequestHandler):
     # ── DELETE ─────────────────────────────────────────────────────────────────
     def do_DELETE(self):
         pt = urlparse(self.path).path
-        if pt.startswith('/api/merchants/'):
+        if pt.startswith('/api/admin/hqs/'):
+            if not self._admin_auth():
+                self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
+            hid = pt[len('/api/admin/hqs/'):]
+            ok  = delete_hq(hid)          # its stores are released, not deleted
+            if ok: print(f'  [admin] HQ deleted: {hid}')
+            self._json({'ok': ok})
+        elif pt.startswith('/api/merchants/'):
             if not self._admin_auth():
                 self._json({'ok': False, 'error': 'Unauthorized'}, 401); return
             mid = pt[len('/api/merchants/'):]

@@ -405,7 +405,9 @@ html:has(#mqOverlay.show),html:has(#mqOverlay.show) body{overflow:hidden}
 </div>
 
 <script src="/datepicker.js?v=6"></script>
+<script src="/dialog.js?v=1"></script>
 <script src="/quota-meter.js?v=1"></script>
+<script src="/hq-store.js?v=1"></script>
 <script src="/landscape.js?v=3"></script>
 <script>LandscapeView.mount(document.querySelector('.page > .tc'));</script>
 <script>
@@ -424,9 +426,15 @@ if (!TOKEN) window.location.href = '/';
   let gone = false;
   window.fetch = async (...args) => {
     const res = await raw(...args);
-    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')) {
-      gone = true;            // one logout even when several requests fail at once
-      doLogout();
+    if (res.status === 401 && !gone && !String(args[0] || '').includes('/login')
+        && !String(args[0] || '').includes('/merchant/me')) {
+      // Check before logging out.  An HQ showing All Stores gets a 401 by design
+      // from anything that only means something for one merchant, and that is not
+      // a dead session -- /merchant/me is the test that holds for both.
+      if (!(await HQ.sessionAlive())) {
+        gone = true;          // one logout even when several requests fail at once
+        doLogout();
+      }
     }
     return res;
   };
@@ -442,7 +450,9 @@ const f = n => {
 };
 const fd  = d => { const [y,m,dd]=d.split('-'); return `${dd}/${m}/${y}`; };
 const fm  = n => parseFloat(n).toLocaleString('en-MY',{minimumFractionDigits:2,maximumFractionDigits:2});
-const hdr = () => ({'Authorization': 'Bearer ' + TOKEN});
+// X-Store carries the HQ's picked store; it is absent for a merchant login and for
+// an HQ viewing All Stores, which is what makes the server aggregate.
+const hdr = () => Object.assign({'Authorization': 'Bearer ' + TOKEN}, HQ.headers());
 
 function makeRow(r, tot) {
   const c = tot ? ' class="tot"' : '';
@@ -464,10 +474,10 @@ function clrErr()   { document.getElementById('err').style.display='none'; }
 async function load() {
   const s = document.getElementById('s').value;
   const e = document.getElementById('e').value;
-  if (!s||!e) return alert('Please select both dates.');
-  if (s > e)  return alert('"From" must be before "To".');
+  if (!s||!e) return Dlg.alert('Please select both dates.');
+  if (s > e)  return Dlg.alert('"From" must be before "To".');
   const days = Math.round((new Date(e)-new Date(s))/86400000)+1;
-  if (days > 31) return alert(`Selected range is ${days} days. Maximum is 31 days — please select a shorter period.`);
+  if (days > 31) return Dlg.alert(`Selected range is ${days} days. Maximum is 31 days — please select a shorter period.`);
   clrErr();
   document.getElementById('stats').style.display = 'none';
   document.getElementById('bLoad').disabled = true;
@@ -515,9 +525,9 @@ async function doExport() {
   btn.disabled = true; btn.textContent = '⏳';
   try {
     const r = await fetch(`/api/merchant/report/export?start=${s}&end=${e}`, {
-      headers: {'Authorization': 'Bearer ' + TOKEN}
+      headers: hdr()
     });
-    if (!r.ok) { const d = await r.json().catch(()=>({})); alert(d.error || 'Export failed'); return; }
+    if (!r.ok) { const d = await r.json().catch(()=>({})); await Dlg.alert(d.error || 'Export failed'); return; }
     const blob = await r.blob();
     const a = document.createElement('a');
     const cd = r.headers.get('Content-Disposition') || '';
@@ -527,7 +537,7 @@ async function doExport() {
     a.click();
     URL.revokeObjectURL(a.href);
   } catch(ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = orig;
   }
@@ -544,7 +554,7 @@ async function ccConfirm() {
   if (pw !== 'Aabm9901') { document.getElementById('ccErr').textContent = 'Wrong password.'; return; }
   ccClose();
   await fetch('/api/cache/clear', {method:'POST', headers: hdr()});
-  alert('Cache cleared. Next load will re-fetch from Pospal.');
+  await Dlg.alert('Cache cleared. Next load will re-fetch from Pospal.');
 }
 function ccClose() { document.getElementById('ccOverlay').classList.remove('show'); }
 
@@ -563,6 +573,8 @@ QuotaMeter.mount({
 function doLogout() {
   sessionStorage.removeItem('merchantToken');
   sessionStorage.removeItem('merchantName');
+  sessionStorage.removeItem('hqStore');      // else the next login inherits this HQ's pick
+  sessionStorage.removeItem('hqIsHq');
   window.location.href = '/';
 }
 
@@ -639,10 +651,10 @@ function rwDownload() {
   URL.revokeObjectURL(a.href);
 }
 
-function downloadAR(fmt) {
+async function downloadAR(fmt) {
   const s = document.getElementById('s').value;
   const e = document.getElementById('e').value;
-  if (!s || !e) return alert('Please select a date range first.');
+  if (!s || !e) return Dlg.alert('Please select a date range first.');
   _arFmt = fmt;
   const isSqlAr = fmt.startsWith('sql');
   checkRefundsThen(() => {
@@ -685,7 +697,7 @@ async function arConfirm() {
     if (res.status === 401) { doLogout(); return; }
     if (!res.ok) {
       const d = await res.json().catch(()=>({error:'Server error'}));
-      alert('Export failed: ' + (d.error || res.status)); return;
+      await Dlg.alert('Export failed: ' + (d.error || res.status)); return;
     }
     const blob  = await res.blob();
     const aEl   = document.createElement('a');
@@ -695,7 +707,7 @@ async function arConfirm() {
     aEl.click();
     URL.revokeObjectURL(aEl.href);
   } catch (ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = origText;
   }
@@ -728,10 +740,10 @@ let _jeFmt = 'journal';
 let _jeAdvanced = false;
 let _jePayCodes = [];  // [{code, name}]
 
-function downloadJE(fmt) {
+async function downloadJE(fmt) {
   const s = document.getElementById('s').value;
   const e = document.getElementById('e').value;
-  if (!s || !e) return alert('Please select a date range first.');
+  if (!s || !e) return Dlg.alert('Please select a date range first.');
   _jeFmt = fmt || 'journal';
   const saved = jeLoadSettings();
   document.getElementById('jeCashAcc').value  = saved.cashAcc  || '320-0000';
@@ -837,7 +849,7 @@ async function jeConfirm() {
     if (res.status === 401) { doLogout(); return; }
     if (!res.ok) {
       const d = await res.json().catch(()=>({error:'Server error'}));
-      alert('Export failed: ' + (d.error || res.status)); return;
+      await Dlg.alert('Export failed: ' + (d.error || res.status)); return;
     }
     const blob = await res.blob();
     const aEl  = document.createElement('a');
@@ -847,7 +859,7 @@ async function jeConfirm() {
     aEl.click();
     URL.revokeObjectURL(aEl.href);
   } catch (ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = origText;
   }
@@ -963,10 +975,10 @@ function siSaveSettings(s) { localStorage.setItem(SI_SETTINGS_KEY, JSON.stringif
 
 let _siFmt = 'sales';
 
-function downloadSI(fmt) {
+async function downloadSI(fmt) {
   const s = document.getElementById('s').value;
   const e = document.getElementById('e').value;
-  if (!s || !e) return alert('Please select a date range first.');
+  if (!s || !e) return Dlg.alert('Please select a date range first.');
   _siFmt = fmt || 'sales';
   checkRefundsThen(() => {
     const saved = siLoadSettings();
@@ -1001,7 +1013,7 @@ async function siConfirm() {
     if (res.status === 401) { doLogout(); return; }
     if (!res.ok) {
       const d = await res.json().catch(()=>({error:'Server error'}));
-      alert('Export failed: ' + (d.error || res.status)); return;
+      await Dlg.alert('Export failed: ' + (d.error || res.status)); return;
     }
     const blob = await res.blob();
     const aEl  = document.createElement('a');
@@ -1011,7 +1023,7 @@ async function siConfirm() {
     aEl.click();
     URL.revokeObjectURL(aEl.href);
   } catch (ex) {
-    alert('Export error: ' + ex.message);
+    await Dlg.alert('Export error: ' + ex.message);
   } finally {
     btn.disabled = false; btn.textContent = origText;
   }
@@ -1036,12 +1048,15 @@ const drp = new DateRangePicker('s', 'e', () => {});
 // Fetch merchant name in background
 (async () => {
   try {
-    const r = await fetch('/api/merchant/me', {headers: hdr()});
-    if (!r.ok) { doLogout(); return; }
-    const d2 = await r.json();
+    const d2 = await HQ.me();
+    if (!d2) { doLogout(); return; }
     document.getElementById('merchantName').textContent = d2.name;
     document.getElementById('tcTitle').textContent = 'Daily Sales Breakdown — ' + d2.name;
     _merchantAccount = d2.account || '';
+    // Draws the store picker for an HQ; a no-op for a merchant login.
+    HQ.mount(d2);
+    // Member QR is one merchant's portal — the server only reports it for a
+    // single store, so the button stays hidden while All Stores is showing.
     if (d2.member_portal) document.getElementById('btnMemberQr').style.display = '';
   } catch { doLogout(); }
 })();
