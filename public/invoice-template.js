@@ -34,7 +34,7 @@ window.InvoiceTemplate = (function () {
                        input: 'TextBox'};
 
   // Placeholder variables usable inside Text blocks and element overrides
-  const PLACEHOLDERS = ['invoice_no', 'date', 'time', 'cashier', 'table', 'member_name', 'member_phone',
+  const PLACEHOLDERS = ['invoice_no', 'original_invoice_no', 'date', 'time', 'cashier', 'table', 'member_name', 'member_phone',
                         'points', 'balance', 'company_name', 'ssm', 'sst', 'phone', 'email', 'address',
                         'subtotal', 'discount', 'tax', 'service_charge', 'rounding', 'total',
                         'items_count', 'qty_total', 'remark', 'ticket_remark'];
@@ -58,11 +58,13 @@ window.InvoiceTemplate = (function () {
   //   opt   — visibility lives in block.opts[opt] instead (def = default when unset)
   //   g     — group: fields can only be reordered within the same group
   //   fixed — keeps its place (not reorderable)
+  //   refund — only exists on the refund note
   // The admin's custom order is stored per block as opts.order = [k, ...].
   const BLOCK_FIELDS = {
     header:  [{k: 'co_name', l: 'Company Name', g: 'co'}, {k: 'co_info', l: 'Company Details', g: 'co'},
               {k: 'co_regs', l: 'SSM / SST', g: 'co'},
               {k: 'title', l: 'Title', g: 'doc'}, {k: 'inv_no', l: 'Invoice No', g: 'doc'},
+              {k: 'orig_no', l: 'Original Invoice No', g: 'doc', refund: true},
               {k: 'inv_date', l: 'Invoice Date', g: 'doc'}],
     meta:    [{k: 'invoice_no', l: 'Invoice No', opt: 'invoice_no', def: false},
               {k: 'date', l: 'Date', opt: 'date', def: false},
@@ -125,9 +127,10 @@ window.InvoiceTemplate = (function () {
   // Row data of an added field, or null when it has nothing to show
   function extraRow(type, e, c, valKey) {
     if (e.src) {
+      const l = extraLabel(type, e);
       const v = e.src === 'ticket_remark' ? c.posRemark : c.vars[e.src];
       const val = v == null ? '' : String(v);
-      return val ? {lbl: extraLabel(type, e), val} : null;
+      return val ? {lbl: c.w.labels[l] || l, val} : null;
     }
     const tpl = (c.el[valKey] || {}).text || e.value || '';
     if (!c.edit && !subst(tpl, c.vars).replace(/<br>/g, '').trim()) return null;
@@ -185,6 +188,39 @@ window.InvoiceTemplate = (function () {
     }));
   }
 
+  // ── Sales invoice vs refund note ────────────────────────────────────────────
+  const isRefund = t => String((t && t.ticketType) || '').toUpperCase() === 'SELL_RETURN';
+
+  // Default wording of each document. Pospal reports a refund's amounts as
+  // positive numbers, so the words are what tells the reader the money went back.
+  const WORDING = {
+    sale:   {title: 'TAX INVOICE', no: 'Invoice No', total: 'TOTAL', pay: 'Payment Method',
+             reg: 'This is a tax invoice issued by {company_name}. SST Registration No: {sst}',
+             footer: 'Thank you for your purchase!', labels: {}},
+    refund: {title: 'REFUND NOTE', no: 'Refund No', total: 'TOTAL REFUND', pay: 'Refund Method',
+             reg: 'This is a refund note issued by {company_name}. SST Registration No: {sst}',
+             footer: 'Thank you.', labels: {'Invoice No': 'Refund No', 'Total Paid': 'Total Refunded'}},
+  };
+
+  // The refund note's design {accent, blocks, el}. s.refund holds it once the
+  // admin has customised it; until then it follows the sales design, minus what
+  // was written for a sale: the texts below go back to the refund wording, and
+  // free Text blocks (bank details, payment terms) start hidden — a refund note
+  // must not ask the customer to pay. The title always shows.
+  const SALE_TEXTS = ['title', 'inv_no', 'lbl_invoice_no', 'lbl_hx_invoice_no', 'tot_total_lbl',
+                      'pay_lbl', 'lbl_px_total', 'reg_note', 'footer_text'];
+  function refundDesign(s) {
+    const r = s.refund;
+    if (r && Array.isArray(r.blocks) && r.blocks.length)
+      return {accent: r.accent || '', blocks: r.blocks, el: r.el || {}};
+    const el = JSON.parse(JSON.stringify(s.el || {}));
+    SALE_TEXTS.forEach(k => { if (el[k]) delete el[k].text; });
+    if (el.title) delete el.title.show;
+    const blocks = JSON.parse(JSON.stringify(normalizeBlocks(s)));
+    blocks.forEach(b => { if (b.type === 'text') b.show = false; });
+    return {accent: s.accent || '', blocks, el};
+  }
+
   // ── Render context ──────────────────────────────────────────────────────────
   function makeCtx(t, s, opts) {
     const member = opts.member || null;
@@ -196,14 +232,15 @@ window.InvoiceTemplate = (function () {
     const disc = itemDiscount(t),   net = r2(t.totalAmount || 0);
     const gross = r2(items.reduce((sm, i) => sm + r2((i.sellPrice || 0) * (i.quantity || 0)), 0));
     const accent = ((s.accent || '').trim()) || '#f60';
-    const title  = ((s.title  || '').trim()) || 'TAX INVOICE';
+    const w      = WORDING[isRefund(t) ? 'refund' : 'sale'];
+    const title  = (!isRefund(t) && (s.title || '').trim()) || w.title;
     const merch  = s.name || opts.fallbackName || '3FS Technology';
     const addrParts = [s.addr1, s.addr2, [s.post, s.city].filter(Boolean).join(' '), s.state].filter(Boolean);
     const remark    = (opts.remark || '').trim();     // typed by the user for this invoice
     const posRemark = (t.remark   || '').trim();     // typed into Pospal on the ticket
 
     const vars = {
-      invoice_no: t.sn || '—', date: dateStr, time: tp ? tp.slice(0, 5) : '',
+      invoice_no: t.sn || '—', original_invoice_no: t.origSn || '', date: dateStr, time: tp ? tp.slice(0, 5) : '',
       cashier: (t.cashier || {}).name || '', table: (t.ticketOnTable || {}).tableCardNo || '',
       member_name: member ? (member.name || '') : '', member_phone: member ? (member.phone || '') : '',
       points: member && member.point != null ? member.point : '',
@@ -218,7 +255,7 @@ window.InvoiceTemplate = (function () {
     // TextBox content: saved per-merchant defaults (s.inputs) merged with any
     // per-invoice overrides passed in opts.inputs (the Report page print flow).
     const inputs = Object.assign({}, s.inputs || {}, opts.inputs || {});
-    return {t, s, el: s.el || {}, edit: !!opts.edit, member, remark, posRemark, dateStr, tp,
+    return {t, s, w, el: s.el || {}, edit: !!opts.edit, member, remark, posRemark, dateStr, tp,
             tax, svc, rnd, disc, net, gross, accent, title, merch, addrParts, vars, inputs, PM: opts.PM || {}};
   }
 
@@ -295,13 +332,17 @@ window.InvoiceTemplate = (function () {
       co[key] = () => extraLine('header', e, c, {og: 'co',
         style: 'font-size:11px;color:#52525b;margin-top:' + (ctr ? '3px' : '4px') + ';'});
     });
+    // Refund note only: the receipt being returned (left out when Pospal has none)
+    const origE = opts => c.vars.original_invoice_no
+      ? E(c, 'orig_no', 'Original Invoice No', 'Original Invoice No: {original_invoice_no}', null,
+          Object.assign({ord: 'orig_no', og: 'doc'}, opts)) : '';
     const ord = fieldOrder('header', o);
     const coHtml = ord.filter(k => co[k]).map(k => co[k]()).join('');
     const docKeys = ord.filter(k => fieldGroup('header', k, o) === 'doc');
     if (ctr) {
       // Centered receipt look: company block on top, a hairline, then the title
       // (uppercase, spaced) with a muted No · Date line beneath it.
-      const lineE = k => k === 'inv_no'
+      const lineE = k => k === 'orig_no' ? origE() : k === 'inv_no'
         ? E(c, 'inv_no', 'Invoice No', 'No: {invoice_no}', null, {ord: 'inv_no', og: 'doc'})
         : E(c, 'inv_date', 'Invoice Date', 'Date: {date} · {time}', null, {ord: 'inv_date', og: 'doc'});
       let doc = '', run = [];
@@ -326,6 +367,7 @@ window.InvoiceTemplate = (function () {
     const docE = {
       title:    () => E(c, 'title', 'Document Title', c.title, null, {tag: 'h1', ord: 'title', og: 'doc'}),
       inv_no:   () => E(c, 'inv_no', 'Invoice No', 'No: {invoice_no}', null, {tag: 'div', cls: 'inv-no', ord: 'inv_no', og: 'doc'}),
+      orig_no:  () => origE({tag: 'div', cls: 'inv-no', style: 'margin-top:2px;'}),
       inv_date: () => E(c, 'inv_date', 'Invoice Date', 'Date: {date} · {time}', null, {tag: 'div', cls: 'inv-date', ord: 'inv_date', og: 'doc'}),
     };
     return `<div class="inv-hdr">
@@ -336,7 +378,7 @@ window.InvoiceTemplate = (function () {
 
   function metaRows(o, c) {
     const v = c.vars, rows = [];
-    if (o.invoice_no) rows.push({key: 'invoice_no', lbl: 'Invoice No', val: v.invoice_no});
+    if (o.invoice_no) rows.push({key: 'invoice_no', lbl: c.w.no, val: v.invoice_no});
     if (o.date)       rows.push({key: 'date', lbl: 'Date', val: v.date + (v.time ? ' · ' + v.time : '')});
     if (o.cashier !== false && v.cashier) rows.push({key: 'cashier', lbl: 'Cashier', val: v.cashier});
     if (o.table   !== false && v.table)   rows.push({key: 'table',   lbl: 'Table',   val: v.table});
@@ -438,14 +480,14 @@ window.InvoiceTemplate = (function () {
     // TOTAL is always the last row.
     return `<div class="totals-wrap"><div class="totals">
       ${fieldOrder('totals', o).filter(k => ROWS[k]).map(k => ROWS[k]()).join('')}
-      ${!off('tot_total_lbl') ? `<div class="trow tot">${E(c, 'tot_total_lbl', 'Total · Label', 'TOTAL')}${val('tot_total_val', 'Total', 'RM ' + fm(c.net), `color:${c.accent};`)}</div>` : ''}
+      ${!off('tot_total_lbl') ? `<div class="trow tot">${E(c, 'tot_total_lbl', 'Total · Label', c.w.total)}${val('tot_total_val', 'Total', 'RM ' + fm(c.net), `color:${c.accent};`)}</div>` : ''}
     </div></div>`;
   }
 
   function renderPayment(o, c) {
     const pills = (c.t.payments || []).map(p => `<span class="pill">${esc(c.PM[p.code] || p.code)} · RM ${fm(p.amount || 0)}</span>`).join('');
     const PARTS = {
-      pay_lbl:   () => E(c, 'pay_lbl', 'Payment · Label', 'Payment Method', null, {tag: 'div', cls: 'pay-lbl', ord: 'pay_lbl'}),
+      pay_lbl:   () => E(c, 'pay_lbl', 'Payment · Label', c.w.pay, null, {tag: 'div', cls: 'pay-lbl', ord: 'pay_lbl'}),
       pay_items: () => E(c, 'pay_items', 'Payment · Values', '', pills, {tag: 'div', text: false, ord: 'pay_items'}),
     };
     const xm = {}; extras('payment', o).forEach(e => { xm[extraKey('payment', e)] = e; });
@@ -457,13 +499,12 @@ window.InvoiceTemplate = (function () {
 
   function renderFooter(o, c) {
     const s = c.s;
-    const regDef = 'This is a tax invoice issued by {company_name}. SST Registration No: {sst}';
     // The per-invoice Additional Remark always follows the Transaction Remark.
     const PARTS = {
-      reg_note: () => (s.sst || (c.el.reg_note || {}).text) ? E(c, 'reg_note', 'Tax Note', regDef, null, {tag: 'div', cls: 'reg-note', ord: 'reg_note'}) : '',
+      reg_note: () => (s.sst || (c.el.reg_note || {}).text) ? E(c, 'reg_note', 'Tax Note', c.w.reg, null, {tag: 'div', cls: 'reg-note', ord: 'reg_note'}) : '',
       pos_remark: () => `${(c.posRemark && (c.el.pos_remark || {}).show !== false) ? `<div style="margin-bottom:12px;padding:10px 12px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;font-size:12px;color:#78350f"${ordA(c, 'pos_remark')}><span style="font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:#b45309;display:block;margin-bottom:4px">Transaction Remark</span>${esc(c.posRemark)}</div>` : ''}
       ${c.remark ? `<div style="margin-bottom:12px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;color:#334155"><span style="font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:#64748b;display:block;margin-bottom:4px">Additional Remark</span>${esc(c.remark)}</div>` : ''}`,
-      footer_text: () => E(c, 'footer_text', 'Footer Text', s.footer || 'Thank you for your purchase!', null, {tag: 'div', cls: 'footer-note', ord: 'footer_text'}),
+      footer_text: () => E(c, 'footer_text', 'Footer Text', s.footer || c.w.footer, null, {tag: 'div', cls: 'footer-note', ord: 'footer_text'}),
     };
     const xm = {}; extras('footer', o).forEach(e => { xm[extraKey('footer', e)] = e; });
     return fieldOrder('footer', o).map(k => PARTS[k] ? PARTS[k]()
@@ -796,6 +837,7 @@ thead th[data-el].el-sel{outline-color:#fff;box-shadow:inset 0 0 0 999px rgba(25
 
   // ── Page builder ────────────────────────────────────────────────────────────
   // t: ticket, s: invoice settings, opts: {autoprint, remark, member, PM, fallbackName, edit}
+  // A refund ticket is drawn with the refund design (see refundDesign).
   // The WhatsApp share link gets opened on a phone far more often than on a
   // desktop, and this document is laid out for 680px.  Screen-only on purpose:
   // printing keeps the desktop layout, and `.pdfing` — set on <body> only while
@@ -828,6 +870,7 @@ tbody td.r{white-space:nowrap}
   function build(t, s, opts) {
     opts = opts || {};
     s    = s    || {};
+    if (isRefund(t)) s = Object.assign({}, s, refundDesign(s));
     const c = makeCtx(t, s, opts);
     const blocks = normalizeBlocks(s);
     const visible = opts.edit ? blocks : blocks.filter(b => b.show);
@@ -906,7 +949,7 @@ ${!opts.edit && opts.autoprint ? `<script>window.onload=function(){window.print(
 </body></html>`;
   }
 
-  return {build, defaultBlocks, normalizeBlocks, BLOCK_NAMES, PLACEHOLDERS, BLOCK_ELEMENTS,
+  return {build, isRefund, refundDesign, WORDING, defaultBlocks, normalizeBlocks, BLOCK_NAMES, PLACEHOLDERS, BLOCK_ELEMENTS,
           BLOCK_FIELDS, FIELD_GROUPS, fieldOrder, fieldGroup, EXTRA_DATA, EXTRA_GROUP, extras, extraKey, extraLabel,
           BOX_PRESETS, boxKind, textColor};
 })();

@@ -2,6 +2,28 @@
 
 ---
 
+## v2.1.0 — 2026-12-24
+
+### New
+- **Refunds now print as a Refund Note.** A refund used to come out looking
+  exactly like a sale, headed TAX INVOICE. It is now headed REFUND NOTE, with
+  Total Refund and Refund Method in place of Total and Payment Method. The
+  WhatsApp message and the PDF file name follow. Sales invoices are unchanged.
+- **Original Invoice No on the Refund Note.** It shows the receipt that was
+  refunded, even when that sale was on an earlier day. The line is left out when
+  the cashier did not pick a sale to refund, or that day has not been synced.
+- **Two template designs per merchant.** The invoice template editor in the Admin
+  Console has two tabs, Sales Invoice and Refund Note. Until the Refund Note is
+  changed it follows the Sales Invoice design, so nothing needs setting up.
+  Reset to Default on that tab makes it follow the Sales Invoice again.
+
+### Changed
+- **Payment instructions stay off the Refund Note.** Text blocks written for the
+  sales invoice, such as bank account details, start hidden there so a refund
+  never asks the customer to pay. They can be switched on in the Refund Note tab.
+
+---
+
 ## v2.0.0 — 2026-12-22
 
 ### New

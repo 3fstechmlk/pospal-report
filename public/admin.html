@@ -785,6 +785,11 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
     </div>
     <div class="ir-body">
       <div class="ir-form">
+        <div class="ir-tabs">
+          <button class="ir-tab" id="irTabSale" onclick="irSwitch('sale')">Sales Invoice</button>
+          <button class="ir-tab" id="irTabRefund" onclick="irSwitch('refund')">Refund Note</button>
+        </div>
+        <div class="ir-hint" id="irRefundHint" style="margin:0 0 12px"></div>
         <div class="section-div" style="border-top:none;margin-top:0;padding-top:0"><span>Layout</span></div>
         <div id="irBlocks"></div>
         <div class="ir-add">
@@ -830,7 +835,7 @@ input.search{flex:1 1 100%;width:auto;padding:9px 12px}
 
 <div class="toast" id="toast"></div>
 
-<script src="/invoice-template.js?v=23"></script>
+<script src="/invoice-template.js?v=25"></script>
 <script src="/dialog.js?v=1"></script>
 <script>
 // ── Stale session → out ─────────────────────────────────────────────────
@@ -1856,6 +1861,11 @@ let irMid = null, irBlocks = [], irSelId = null, irDragFrom = null;
 let irSettings = {};   // full settings object loaded from server (info fields etc.)
 let irEl = {};         // per-element overrides: {key: {text, size, bold, italic, color, family}}
 let irAccent = '';     // accent color override ('' = default)
+// The three above are the design on screen. A merchant has two: the sales invoice
+// and the refund note. irRefund stays null while the refund note simply follows
+// the sales design; it becomes its own design on the first change made to it.
+let irKind = 'sale', irSale = null, irRefund = null;
+let irRefundBase = '';   // the followed design as opened, to tell whether it was changed
 
 // Sample transaction shown in the live preview (mirrors a real invoice layout)
 const IR_SAMPLE_TICKET = {
@@ -1873,6 +1883,7 @@ const IR_SAMPLE_TICKET = {
   ],
   payments: [{code: 'BANK', amount: 1916.00}],
 };
+const IR_SAMPLE_REFUND = Object.assign({}, IR_SAMPLE_TICKET, {ticketType: 'SELL_RETURN', origSn: '20260714183012446003', remark: 'Goods returned'});
 const IR_SAMPLE_MEMBER = {name: 'EVERLYN GOH', phone: '3123228683', point: 0, balance: 0};
 
 function normHex(c) {
@@ -1896,27 +1907,49 @@ async function openEditReport(mid) {
     if (d.ok) s = d.settings || {};
   } catch (e) { showToast('Failed to load settings: ' + e.message); }
   irSettings = s;
-  irEl = JSON.parse(JSON.stringify(s.el || {}));
-  irAccent = s.accent || '';
-  document.getElementById('irAccent').value = normHex(irAccent);
-  irBlocks = JSON.parse(JSON.stringify(InvoiceTemplate.normalizeBlocks(s)));
-  renderIrBlocks();
-  irPopClose();
+  irSale = {accent: s.accent || '', blocks: InvoiceTemplate.normalizeBlocks(s), el: s.el || {}};
+  irRefund = s.refund || null;
+  irShow('sale');
   document.getElementById('irModal').classList.add('show');
+}
+
+// Put one of the two designs on screen
+function irShow(kind) {
+  irKind = kind;
+  const d = JSON.parse(JSON.stringify(kind === 'sale' ? irSale
+    : InvoiceTemplate.refundDesign(Object.assign({}, irSettings, irSale, {refund: irRefund}))));
+  irAccent = d.accent; irBlocks = d.blocks; irEl = d.el; irSelId = null;
+  document.getElementById('irAccent').value = normHex(irAccent);
+  document.getElementById('irTabSale').classList.toggle('on', kind === 'sale');
+  document.getElementById('irTabRefund').classList.toggle('on', kind === 'refund');
+  irPopClose();
+  renderIrBlocks();
+  irRefundBase = kind === 'refund' && !irRefund ? JSON.stringify(irCurrent()) : '';
   updateIrPreview();
+}
+function irSwitch(kind) { if (kind !== irKind) { irStash(); irShow(kind); } }
+function irCurrent() { return {accent: irAccent, blocks: irBlocks, el: irEl}; }
+// Keep the edits on screen before saving, previewing or switching design
+function irStash() {
+  if (irKind === 'sale') irSale = irCurrent();
+  else irRefund = JSON.stringify(irCurrent()) === irRefundBase ? null : irCurrent();
 }
 function closeIr() { irPopClose(); document.getElementById('irModal').classList.remove('show'); irMid = null; }
 
 function collectIr() {
-  return Object.assign({}, irSettings, {accent: irAccent, blocks: irBlocks, el: irEl});
+  irStash();
+  return Object.assign({}, irSettings, irSale, {refund: irRefund});
 }
 
 function updateIrPreview() {
   if (!irMid) return;
   const m = merchants.find(x => x.id === irMid);
-  const html = InvoiceTemplate.build(IR_SAMPLE_TICKET, collectIr(),
+  const html = InvoiceTemplate.build(irKind === 'refund' ? IR_SAMPLE_REFUND : IR_SAMPLE_TICKET, collectIr(),
     {member: IR_SAMPLE_MEMBER, PM: {}, fallbackName: m ? m.name : '', edit: true});
   document.getElementById('irFrame').srcdoc = html;
+  document.getElementById('irRefundHint').textContent = irKind !== 'refund' ? ''
+    : irRefund ? 'Has its own design. Reset to Default makes it follow the Sales Invoice again.'
+    : 'Follows the Sales Invoice design until you change something here. Text blocks written for sales start hidden.';
 }
 
 // ── Block panel ────────────────────────────────────────────────────────────────
@@ -1939,7 +1972,7 @@ function irElChip(key, el) {
 // Built-in + admin-added fields of a block, as render descriptors.
 function irBlockFields(b) {
   const T = InvoiceTemplate;
-  const base = (T.BLOCK_FIELDS[b.type] || []).map(f => Object.assign({}, f));
+  const base = (T.BLOCK_FIELDS[b.type] || []).filter(f => !f.refund || irKind === 'refund').map(f => Object.assign({}, f));
   const g = (T.EXTRA_GROUP && T.EXTRA_GROUP[b.type]) || '';
   const added = T.extras(b.type, b.opts).map(e => {
     const k = T.extraKey(b.type, e);
@@ -2267,7 +2300,7 @@ let irPopMsg = null;   // last {key, name, def, editable, rect} from the iframe
 
 // Map an element key to the Layout block card it belongs to (popover docks there)
 const IR_KEY_BLOCK = [
-  [/^(co_|title$|inv_)/, 'header'], [/^(lbl_hx_|val_hx_|hx_)/, 'header'],
+  [/^(co_|title$|inv_|orig_no$)/, 'header'], [/^(lbl_hx_|val_hx_|hx_)/, 'header'],
   [/^(lbl_tx_|val_tx_|tot_)/, 'totals'], [/^(lbl_px_|val_px_|px_)/, 'payment'],
   [/^(lbl_fx_|val_fx_|fx_)/, 'footer'], [/^(ix_|th_|items_rows$)/, 'items'],
   [/^(lbl_|val_)/, 'meta'], [/^pay_/, 'payment'], [/^(reg_note|footer_text)$/, 'footer'],
@@ -2367,6 +2400,14 @@ function irPopInsertVar(sel) {
 }
 
 async function resetIrStyle() {
+  if (irKind === 'refund') {
+    if (!await Dlg.confirm('Discard the refund note design and follow the Sales Invoice again?'
+        + '\n\nThis cannot be undone.',
+        {title: 'Reset refund note', okText: 'Reset', danger: true})) return;
+    irRefund = null;
+    irShow('refund');
+    return;
+  }
   if (!await Dlg.confirm('Reset layout, fonts and all element customisations to the default '
       + 'template?\n\nCompany info is kept. This cannot be undone.',
       {title: 'Reset invoice template', okText: 'Reset', danger: true})) return;

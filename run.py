@@ -19,7 +19,7 @@ from urllib.parse import urlparse, parse_qs
 import member_ads
 import item_groups
 
-VERSION  = '2.0.0'
+VERSION  = '2.1.0'
 SSL_CTX  = ssl._create_unverified_context()
 PORT     = int(os.environ.get('PORT') or 8080)   # env override so a local copy can run beside 8080
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -476,6 +476,16 @@ def _save_inv_settings(mid, body):
             inputs = _sanitize_inv_inputs(v)
             if inputs is not None:
                 settings['inputs'] = inputs
+        elif k == 'refund':
+            # The refund note's own design; null = follow the sales design again.
+            if v is None:
+                settings.pop('refund', None)
+            elif isinstance(v, dict):
+                blocks = _sanitize_inv_blocks(v.get('blocks'))
+                if blocks:
+                    settings['refund'] = {'accent': str(v.get('accent') or '')[:500],
+                                          'blocks': blocks,
+                                          'el': _sanitize_inv_el(v.get('el')) or {}}
     fpath = os.path.join(DATA_DIR, f'inv_settings_{mid}.json')
     with open(fpath, 'w', encoding='utf-8') as f:
         json.dump(settings, f, ensure_ascii=False, indent=2)
@@ -1534,6 +1544,29 @@ def collect_day_tickets(merchant, display_date, cache_only=False):
                     result.append(t)
     return result
 
+def add_orig_sn(merchant, tickets):
+    """Set origSn on refund tickets: the receipt number of the sale being returned.
+
+    Pospal only sends sellTicketUid.  A ticket uid opens with the unix time of the
+    sale, which tells which day's cache file holds it, so this costs no API quota.
+    A refund rung up without picking a sale has no sellTicketUid, and a sale that is
+    not cached cannot be looked up: both stay without origSn.
+    """
+    sns, read = {t.get('uid'): t.get('sn') for t in tickets}, set()
+    for t in tickets:
+        uid = t.get('sellTicketUid')
+        if not uid or not _o_is_ref(t):
+            continue
+        if uid not in sns:
+            # +8h to MYT, -6h because cache files run 06:00-05:59
+            bdate = str((datetime.utcfromtimestamp(int(str(uid)[:10])) + timedelta(hours=2)).date())
+            if bdate not in read:
+                read.add(bdate)
+                sns.update({x.get('uid'): x.get('sn')
+                            for x in fetch_tickets(merchant, bdate, cache_only=True)})
+        if sns.get(uid):
+            t['origSn'] = sns[uid]
+
 
 # ── Aggregation ────────────────────────────────────────────────────────────────
 def r2(n): return round(float(n or 0), 2)
@@ -1832,6 +1865,7 @@ def collect_orders_hq(merchants, start, end):
                     t['payments'] = [dict(p, code=pay_name(p.get('code') or 'unknown', methods))
                                      for p in t['payments']]
                 rows.append(t)
+        add_orig_sn(m, rows)
         return rows
 
     tickets = []
@@ -3588,6 +3622,7 @@ class Handler(BaseHTTPRequestHandler):
                         if c is not None:
                             t['customerName'] = c.get('name') or ''
                     enriched.append(t)
+                add_orig_sn(merchant, enriched)
                 all_tickets = enriched
                 pay_methods = dict(_pay_methods.get(mid, {}))
                 pay_methods.update(merchant.get('payOverrides', {}))
